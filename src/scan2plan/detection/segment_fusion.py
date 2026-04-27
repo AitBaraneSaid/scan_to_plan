@@ -21,8 +21,9 @@ _MAX_ITERATIONS = 10
 def fuse_collinear_segments(
     segments: list[DetectedSegment],
     angle_tolerance_deg: float = 3.0,
-    perpendicular_dist: float = 0.03,
+    perpendicular_dist: float = 0.015,
     max_gap: float = 0.20,
+    verbose: bool = False,
 ) -> list[DetectedSegment]:
     """Fusionne les segments quasi-colinéaires en segments continus.
 
@@ -38,7 +39,11 @@ def fuse_collinear_segments(
         segments: Liste de ``DetectedSegment`` en coordonnées métriques.
         angle_tolerance_deg: Tolérance angulaire pour la colinéarité (degrés).
         perpendicular_dist: Distance perpendiculaire maximale (mètres).
+            Défaut 1.5 cm — plus strict que 3 cm pour éviter de fusionner
+            les deux faces d'un même mur (distantes de 15-20 cm).
         max_gap: Gap maximal entre segments à fusionner (mètres).
+        verbose: Si True, logue chaque fusion avec ses métriques (angle,
+            distance perp, gap) et un résumé overlap vs gap en fin.
 
     Returns:
         Liste de ``DetectedSegment`` fusionnés (longueur ≤ entrée).
@@ -54,20 +59,32 @@ def fuse_collinear_segments(
     angle_tol_rad = float(np.deg2rad(angle_tolerance_deg))
     result = list(segments)
     n_initial = len(result)
+    total_overlap = 0
+    total_gap = 0
 
     for iteration in range(_MAX_ITERATIONS):
-        result, n_fused = _fusion_pass(result, angle_tol_rad, perpendicular_dist, max_gap)
+        result, n_fused, n_overlap, n_gap = _fusion_pass(
+            result, angle_tol_rad, perpendicular_dist, max_gap, verbose=verbose
+        )
+        total_overlap += n_overlap
+        total_gap += n_gap
         logger.debug("Fusion passe %d : %d fusions.", iteration + 1, n_fused)
         if n_fused == 0:
             break
 
     logger.info(
-        "Fusion segments : %d → %d segments en %d passes (max %d).",
+        "Fusion segments : %d -> %d segments en %d passes (overlap=%d, gap=%d).",
         n_initial,
         len(result),
         iteration + 1,
-        _MAX_ITERATIONS,
+        total_overlap,
+        total_gap,
     )
+    if verbose:
+        logger.info(
+            "Micro-fusion: %d par overlap, %d par gap, total %d",
+            total_overlap, total_gap, total_overlap + total_gap,
+        )
     return result
 
 
@@ -76,7 +93,8 @@ def _fusion_pass(
     angle_tol_rad: float,
     perp_dist: float,
     max_gap: float,
-) -> tuple[list[DetectedSegment], int]:
+    verbose: bool = False,
+) -> tuple[list[DetectedSegment], int, int, int]:
     """Effectue une passe de fusion sur la liste de segments.
 
     Args:
@@ -84,13 +102,16 @@ def _fusion_pass(
         angle_tol_rad: Tolérance angulaire en RADIANS.
         perp_dist: Distance perpendiculaire max (mètres).
         max_gap: Gap max (mètres).
+        verbose: Si True, logue chaque fusion individuelle.
 
     Returns:
-        (liste fusionnée, nombre de fusions effectuées).
+        (liste fusionnée, n_fused_total, n_overlap, n_gap).
     """
     used = [False] * len(segments)
     fused: list[DetectedSegment] = []
     n_fused = 0
+    n_overlap = 0
+    n_gap = 0
 
     for i, seg_i in enumerate(segments):
         if used[i]:
@@ -99,23 +120,42 @@ def _fusion_pass(
         for j in range(i + 1, len(segments)):
             if used[j]:
                 continue
-            if _are_fusible(current, segments[j], angle_tol_rad, perp_dist, max_gap):
+            fusible, gap_val = _are_fusible_detail(
+                current, segments[j], angle_tol_rad, perp_dist, max_gap
+            )
+            if fusible:
+                if verbose:
+                    angle = angle_between_segments(current.as_tuple(), segments[j].as_tuple())
+                    d = perpendicular_distance_segment_to_segment(
+                        current.as_tuple(), segments[j].as_tuple()
+                    )
+                    logger.info(
+                        "FUSE #%d+#%d: angle=%.1f° perp=%.1fcm gap=%.1fcm "
+                        "len_a=%.0fcm len_b=%.0fcm",
+                        i, j,
+                        float(np.degrees(angle)), d * 100, gap_val * 100,
+                        current.length * 100, segments[j].length * 100,
+                    )
+                if gap_val < 0:
+                    n_overlap += 1
+                else:
+                    n_gap += 1
                 current = _merge_two(current, segments[j])
                 used[j] = True
                 n_fused += 1
         fused.append(current)
         used[i] = True
 
-    return fused, n_fused
+    return fused, n_fused, n_overlap, n_gap
 
 
-def _are_fusible(
+def _are_fusible_detail(
     s1: DetectedSegment,
     s2: DetectedSegment,
     angle_tol_rad: float,
     perp_dist: float,
     max_gap: float,
-) -> bool:
+) -> tuple[bool, float]:
     """Vérifie si deux segments satisfont les 3 critères de fusion.
 
     Args:
@@ -126,18 +166,18 @@ def _are_fusible(
         max_gap: Gap max (mètres).
 
     Returns:
-        True si les segments doivent être fusionnés.
+        ``(fusible, gap_value)`` — gap négatif = overlap, positif = gap réel.
     """
     angle = angle_between_segments(s1.as_tuple(), s2.as_tuple())
     if angle > angle_tol_rad:
-        return False
+        return False, 0.0
 
     d = perpendicular_distance_segment_to_segment(s1.as_tuple(), s2.as_tuple())
     if d > perp_dist:
-        return False
+        return False, 0.0
 
     gap = segments_overlap_or_gap(s1.as_tuple(), s2.as_tuple())
-    return gap <= max_gap
+    return gap <= max_gap, gap
 
 
 def _merge_two(s1: DetectedSegment, s2: DetectedSegment) -> DetectedSegment:

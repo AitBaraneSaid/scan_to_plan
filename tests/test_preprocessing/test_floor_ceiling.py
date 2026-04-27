@@ -10,6 +10,7 @@ from scan2plan.preprocessing.floor_ceiling import (
     NoCeilingDetectedError,
     detect_floor,
     detect_ceiling,
+    detect_floor_ceiling_robust,
     filter_vertical_range,
 )
 
@@ -89,6 +90,113 @@ class TestDetectCeiling:
         pts = np.zeros((50, 3), dtype=np.float64)  # tous à Z=0
         with pytest.raises(NoCeilingDetectedError):
             detect_ceiling(pts, floor_z=0.0, min_height=2.0)
+
+
+class TestDetectFloorCeilingRobust:
+    """Tests pour detect_floor_ceiling_robust — algorithme empreinte XY pour RTC360."""
+
+    @staticmethod
+    def _make_apartment(
+        z_floor: float = -1.55,
+        z_ceiling: float = 1.15,
+        floor_extent: float = 8.0,
+        n_floor: int = 2000,
+        n_ceiling: int = 2000,
+        n_walls: int = 3000,
+        rng: np.random.Generator | None = None,
+    ) -> np.ndarray:
+        """Nuage synthétique RTC360 : sol à z_floor, plafond à z_ceiling."""
+        if rng is None:
+            rng = np.random.default_rng(42)
+        # Sol — grande empreinte (σ=2 cm : réaliste pour une dalle béton scannée)
+        floor_pts = np.column_stack([
+            rng.uniform(0, floor_extent, n_floor),
+            rng.uniform(0, floor_extent * 0.75, n_floor),
+            rng.normal(z_floor, 0.02, n_floor),
+        ])
+        # Plafond — grande empreinte
+        ceil_pts = np.column_stack([
+            rng.uniform(0, floor_extent, n_ceiling),
+            rng.uniform(0, floor_extent * 0.75, n_ceiling),
+            rng.normal(z_ceiling, 0.02, n_ceiling),
+        ])
+        # Murs — points intermédiaires
+        wall_z = rng.uniform(z_floor, z_ceiling, n_walls)
+        wall_pts = np.column_stack([
+            rng.uniform(0, floor_extent, n_walls),
+            rng.uniform(0, floor_extent * 0.75, n_walls),
+            wall_z,
+        ])
+        return np.vstack([floor_pts, ceil_pts, wall_pts])
+
+    def test_standard_apartment(self) -> None:
+        """Sol à -1.55 m, plafond à +1.15 m → hauteur 2.70 m détectée."""
+        pts = self._make_apartment(z_floor=-1.55, z_ceiling=1.15)
+        z_floor, z_ceiling, info = detect_floor_ceiling_robust(pts)
+        assert abs(z_floor - (-1.55)) < 0.05, f"Sol attendu -1.55, obtenu {z_floor:.3f}"
+        assert abs(z_ceiling - 1.15) < 0.05, f"Plafond attendu +1.15, obtenu {z_ceiling:.3f}"
+        assert abs(info["height"] - 2.70) < 0.10
+        assert "all_peaks" in info
+        assert info["floor_footprint"] > 0.0
+        assert info["ceiling_footprint"] > 0.0
+
+    def test_with_table(self) -> None:
+        """Table à Z=-0.75 (empreinte 0.5 m²) ne doit pas être pris pour le sol."""
+        rng = np.random.default_rng(0)
+        pts = self._make_apartment(z_floor=-1.55, z_ceiling=1.15, rng=rng)
+        # Table : 50 cm × 100 cm, 300 points, à 80 cm au-dessus du sol
+        table_pts = np.column_stack([
+            rng.uniform(2.0, 2.5, 300),
+            rng.uniform(2.0, 3.0, 300),
+            rng.normal(-0.75, 0.005, 300),
+        ])
+        pts = np.vstack([pts, table_pts])
+        z_floor, _, _ = detect_floor_ceiling_robust(pts)
+        assert abs(z_floor - (-1.55)) < 0.10, (
+            f"Sol attendu -1.55, obtenu {z_floor:.3f} — table confondue avec le sol"
+        )
+
+    def test_with_staircase(self) -> None:
+        """Palier à Z=-0.55 (empreinte 3 m²) ne doit pas être pris pour le sol."""
+        rng = np.random.default_rng(1)
+        pts = self._make_apartment(z_floor=-1.55, z_ceiling=1.15, rng=rng)
+        # Palier : 1.5 m × 2.0 m, 600 points
+        stair_pts = np.column_stack([
+            rng.uniform(3.0, 4.5, 600),
+            rng.uniform(1.0, 3.0, 600),
+            rng.normal(-0.55, 0.005, 600),
+        ])
+        pts = np.vstack([pts, stair_pts])
+        z_floor, _, _ = detect_floor_ceiling_robust(pts)
+        assert abs(z_floor - (-1.55)) < 0.10, (
+            f"Sol attendu -1.55, obtenu {z_floor:.3f} — palier confondu avec le sol"
+        )
+
+    def test_scanner_height(self) -> None:
+        """La hauteur du scanner doit être ~1.55 m au-dessus du sol (trépied standard)."""
+        pts = self._make_apartment(z_floor=-1.55, z_ceiling=1.15)
+        _, _, info = detect_floor_ceiling_robust(pts)
+        scanner_h = info["scanner_height"]
+        assert 1.0 <= scanner_h <= 2.0, (
+            f"Hauteur scanner hors plage attendue [1.0, 2.0] : {scanner_h:.2f} m"
+        )
+        assert abs(scanner_h - 1.55) < 0.15
+
+    def test_multi_floor(self) -> None:
+        """Deux niveaux (RDC + étage) : détecte le bon sol/plafond du RDC."""
+        rng = np.random.default_rng(7)
+        pts_rdc = self._make_apartment(z_floor=-1.55, z_ceiling=1.15, rng=rng)
+        # Dalle d'étage à +1.35 (20 cm au-dessus du plafond RDC)
+        etage_floor_pts = np.column_stack([
+            rng.uniform(0, 8.0, 1000),
+            rng.uniform(0, 6.0, 1000),
+            rng.normal(1.35, 0.005, 1000),
+        ])
+        pts = np.vstack([pts_rdc, etage_floor_pts])
+        z_floor, z_ceiling, _ = detect_floor_ceiling_robust(pts)
+        # La paire RDC (sol=-1.55, plafond=+1.15, h=2.70m) a la meilleure empreinte combinée
+        assert abs(z_floor - (-1.55)) < 0.10, f"Sol RDC attendu -1.55, obtenu {z_floor:.3f}"
+        assert abs(z_ceiling - 1.15) < 0.10, f"Plafond RDC attendu +1.15, obtenu {z_ceiling:.3f}"
 
 
 class TestFilterVerticalRange:

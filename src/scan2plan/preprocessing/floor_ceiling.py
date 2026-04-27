@@ -290,6 +290,194 @@ def detect_ceiling(
     )
 
 
+def detect_floor_ceiling_robust(
+    points: np.ndarray,
+    bin_size_z: float = 0.02,
+    min_height: float = 2.20,
+    max_height: float = 4.00,
+) -> tuple[float, float, dict]:
+    """Détecte le sol et le plafond de manière robuste pour un scan RTC360.
+
+    Le Z=0 du RTC360 est au centre du scanner (~1.55 m au-dessus du sol),
+    pas au sol. Le sol est donc à un Z négatif et le plafond à un Z positif.
+
+    L'algorithme sélectionne la paire (sol, plafond) dont l'empreinte
+    horizontale combinée est maximale — ce qui distingue le sol réel (toute la
+    surface de l'appartement) des faux-planchers comme les tables ou paliers
+    (empreinte réduite).
+
+    Algorithme :
+        1. Histogramme Z avec bins de ``bin_size_z`` mètres, lissé par un
+           filtre gaussien (σ=2 bins = 4 cm).
+        2. Détection de tous les pics significatifs (> 10 % du pic max,
+           distance minimale 20 cm entre deux pics).
+        3. Pour chaque pic, calcul de l'empreinte XY des points dans ±5 cm.
+        4. Sélection de la paire (z_sol, z_plafond) maximisant
+           ``empreinte_sol × empreinte_plafond`` sous contrainte de hauteur
+           dans [``min_height``, ``max_height``].
+        5. Fallback vers ``detect_floor_rdc`` si aucune paire valide n'est
+           trouvée.
+
+    Args:
+        points: Array (N, 3) de coordonnées XYZ en mètres.
+        bin_size_z: Taille des bins de l'histogramme Z (mètres).
+        min_height: Hauteur sous plafond minimale plausible (mètres).
+        max_height: Hauteur sous plafond maximale plausible (mètres).
+
+    Returns:
+        ``(z_floor, z_ceiling, info)`` où ``info`` est un dict contenant :
+
+        - ``all_peaks`` : liste de ``(z, footprint_m2)`` pour chaque pic.
+        - ``floor_footprint`` : empreinte du sol retenu (m²).
+        - ``ceiling_footprint`` : empreinte du plafond retenu (m²).
+        - ``height`` : hauteur sous plafond (m).
+        - ``scanner_height`` : hauteur estimée du scanner au-dessus du sol (m).
+
+    Raises:
+        NoFloorDetectedError: Si l'histogramme ne contient aucun pic.
+    """
+    from scipy.ndimage import gaussian_filter1d
+    from scipy.signal import find_peaks
+
+    z_vals = points[:, 2].astype(np.float64)
+    z_min = float(np.floor(z_vals.min() / bin_size_z) * bin_size_z)
+    z_max = float(np.ceil(z_vals.max() / bin_size_z) * bin_size_z)
+    bins = np.arange(z_min, z_max + bin_size_z, bin_size_z)
+    hist, edges = np.histogram(z_vals, bins=bins)
+    centers = (edges[:-1] + edges[1:]) / 2.0
+
+    if hist.max() == 0:
+        raise NoFloorDetectedError("Histogramme Z vide — nuage de points vide.")
+
+    # sigma=2 bins = 4 cm : lissage léger pour relier les points proches
+    # sans écraser les pics fins (sols plats, plafonds)
+    hist_smooth = gaussian_filter1d(hist.astype(float), sigma=2)
+    min_dist_bins = max(1, int(0.20 / bin_size_z))
+    peaks, _ = find_peaks(
+        hist_smooth,
+        height=hist_smooth.max() * 0.10,
+        distance=min_dist_bins,
+    )
+
+    if len(peaks) == 0:
+        raise NoFloorDetectedError(
+            "Aucun pic de densité Z détecté. Le nuage est peut-être trop bruité."
+        )
+
+    peak_zs = centers[peaks]
+    footprints = _compute_footprints(points, peak_zs, half_band=0.05)
+
+    all_peaks = list(zip(peak_zs.tolist(), footprints))
+    logger.debug("Pics Z détectés : %s", [(f"{z:.3f}m", f"{fp:.1f}m²") for z, fp in all_peaks])
+
+    best_pair = _best_floor_ceiling_pair(peak_zs, footprints, min_height, max_height)
+
+    if best_pair is None:
+        logger.warning(
+            "Aucune paire sol/plafond valide trouvée avec l'algorithme empreinte. "
+            "Fallback vers detect_floor_rdc."
+        )
+        z_floor, z_ceiling = detect_floor_rdc(points, bin_size=bin_size_z)
+        info: dict = {
+            "all_peaks": all_peaks,
+            "floor_footprint": 0.0,
+            "ceiling_footprint": 0.0,
+            "height": z_ceiling - z_floor,
+            "scanner_height": abs(0.0 - z_floor),
+        }
+        return z_floor, z_ceiling, info
+
+    i_floor, i_ceil = best_pair
+    z_floor = float(peak_zs[i_floor])
+    z_ceiling = float(peak_zs[i_ceil])
+    scanner_height = abs(0.0 - z_floor)
+
+    if not (1.0 <= scanner_height <= 2.0):
+        logger.warning(
+            "Hauteur scanner inhabituelle : %.2f m (attendu 1.0-2.0 m). "
+            "Vérifier la détection sol/plafond.",
+            scanner_height,
+        )
+
+    info = {
+        "all_peaks": all_peaks,
+        "floor_footprint": footprints[i_floor],
+        "ceiling_footprint": footprints[i_ceil],
+        "height": z_ceiling - z_floor,
+        "scanner_height": scanner_height,
+    }
+    logger.info(
+        "Sol Z=%.3f m (empreinte %.1f m²), Plafond Z=%.3f m (empreinte %.1f m²), "
+        "H=%.2f m, scanner à %.2f m au-dessus du sol.",
+        z_floor, info["floor_footprint"],
+        z_ceiling, info["ceiling_footprint"],
+        info["height"], scanner_height,
+    )
+    return z_floor, z_ceiling, info
+
+
+def _compute_footprints(
+    points: np.ndarray,
+    peak_zs: np.ndarray,
+    half_band: float = 0.05,
+) -> list[float]:
+    """Calcule l'empreinte XY (dx × dy) des points autour de chaque pic Z.
+
+    Args:
+        points: Array (N, 3).
+        peak_zs: Altitudes Z des pics à évaluer.
+        half_band: Demi-largeur de la bande Z à considérer (mètres).
+
+    Returns:
+        Liste de surfaces d'empreinte en m² (0.0 si < 100 points).
+    """
+    z_vals = points[:, 2]
+    footprints = []
+    for z_peak in peak_zs:
+        mask = np.abs(z_vals - z_peak) < half_band
+        if mask.sum() < 100:
+            footprints.append(0.0)
+            continue
+        pts_xy = points[mask, :2]
+        dx = float(pts_xy[:, 0].max() - pts_xy[:, 0].min())
+        dy = float(pts_xy[:, 1].max() - pts_xy[:, 1].min())
+        footprints.append(dx * dy)
+    return footprints
+
+
+def _best_floor_ceiling_pair(
+    peak_zs: np.ndarray,
+    footprints: list[float],
+    min_height: float,
+    max_height: float,
+) -> tuple[int, int] | None:
+    """Trouve la paire (i_sol, i_plafond) maximisant empreinte_sol × empreinte_plafond.
+
+    Args:
+        peak_zs: Altitudes Z triées des pics.
+        footprints: Empreintes correspondantes (m²).
+        min_height: Hauteur minimale valide (m).
+        max_height: Hauteur maximale valide (m).
+
+    Returns:
+        Indices ``(i_floor, i_ceiling)`` dans ``peak_zs``, ou ``None`` si aucune
+        paire valide n'existe.
+    """
+    best: tuple[int, int] | None = None
+    best_score = 0.0
+    n = len(peak_zs)
+    for i in range(n):
+        for j in range(i + 1, n):
+            height = float(peak_zs[j] - peak_zs[i])
+            if height < min_height or height > max_height:
+                continue
+            score = footprints[i] * footprints[j]
+            if score > best_score:
+                best_score = score
+                best = (i, j)
+    return best
+
+
 def filter_vertical_range(
     points: np.ndarray,
     z_min: float,

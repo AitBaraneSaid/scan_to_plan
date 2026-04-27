@@ -64,9 +64,7 @@ from scan2plan.io.dxf_face_export import export_dxf_faces
 from scan2plan.io.readers import read_point_cloud
 from scan2plan.preprocessing.downsampling import voxel_downsample
 from scan2plan.preprocessing.floor_ceiling import (
-    detect_ceiling,
-    detect_floor,
-    detect_floor_rdc,
+    detect_floor_ceiling_robust,
     filter_vertical_range,
 )
 from scan2plan.preprocessing.outlier_removal import remove_statistical_outliers
@@ -94,13 +92,68 @@ from scan2plan.vectorization.wall_pairing import (
 # ---------------------------------------------------------------------------
 
 _DPI = 150
-_LINEWIDTH = 1.5
+_LINEWIDTH = 2.0
+_MARKER_SIZE = 4
 _FACECOLOR = "black"
 _PAIR_COLORS = [
     "#FF4444", "#44FF44", "#4488FF", "#FFFF44",
     "#FF44FF", "#44FFFF", "#FF8800", "#AA44FF",
 ]
 _GRAY_UNPAIRED = "#666666"
+
+
+# ---------------------------------------------------------------------------
+# Bounding box utile (zoom sur l'appartement, exclut les points extérieurs)
+# ---------------------------------------------------------------------------
+
+def compute_useful_bbox(
+    segments: list,
+    margin: float = 2.0,
+    outlier_percentile: float = 5.0,
+) -> tuple[float, float, float, float] | None:
+    """Calcule la bounding box utile en excluant les segments aberrants.
+
+    Utilise le percentile ``outlier_percentile``–``(100 - outlier_percentile)``
+    sur les X et Y de toutes les extrémités pour exclure les segments de
+    clôtures / murs extérieurs très éloignés.
+
+    Args:
+        segments: Liste de segments (``DetectedSegment`` ou ``Segment``).
+        margin: Marge ajoutée autour de la zone utile (mètres).
+        outlier_percentile: Percentile bas pour le clip (ex. 5 → 5-95%).
+
+    Returns:
+        ``(x_min, y_min, x_max, y_max)`` en mètres, ou ``None`` si la liste
+        est vide.
+    """
+    if not segments:
+        return None
+    xs = [c for s in segments for c in (s.x1, s.x2)]
+    ys = [c for s in segments for c in (s.y1, s.y2)]
+    x_lo = float(np.percentile(xs, outlier_percentile))
+    x_hi = float(np.percentile(xs, 100 - outlier_percentile))
+    y_lo = float(np.percentile(ys, outlier_percentile))
+    y_hi = float(np.percentile(ys, 100 - outlier_percentile))
+    return x_lo - margin, y_lo - margin, x_hi + margin, y_hi + margin
+
+
+def _apply_bbox_zoom(
+    ax: plt.Axes,
+    dmap: DensityMapResult,
+    bbox: tuple[float, float, float, float] | None,
+) -> None:
+    """Applique un zoom en pixels sur l'axe selon la bbox métrique."""
+    if bbox is None:
+        return
+    x_min_m, y_min_m, x_max_m, y_max_m = bbox
+    c_lo, r_hi = metric_to_pixel(
+        x_min_m, y_min_m, dmap.x_min, dmap.y_min, dmap.resolution, dmap.height
+    )
+    c_hi, r_lo = metric_to_pixel(
+        x_max_m, y_max_m, dmap.x_min, dmap.y_min, dmap.resolution, dmap.height
+    )
+    ax.set_xlim(c_lo, c_hi)
+    ax.set_ylim(r_hi, r_lo)
 
 
 # ---------------------------------------------------------------------------
@@ -128,10 +181,11 @@ def _seg_to_px(
 # ---------------------------------------------------------------------------
 
 def _ax_background(ax: plt.Axes, dmap: DensityMapResult) -> None:
-    """Affiche la density map en niveaux de gris sur un axe."""
+    """Affiche la density map (colormap hot, log-scale) sur un axe."""
     img = np.log1p(dmap.image.astype(float))
-    img = (img / img.max() * 255).astype(np.uint8) if img.max() > 0 else img
-    ax.imshow(img, cmap="gray", origin="upper",
+    if img.max() > 0:
+        img = img / img.max()
+    ax.imshow(img, cmap="hot", origin="upper", vmin=0, vmax=1,
               extent=(0, dmap.width, dmap.height, 0))
     ax.set_facecolor(_FACECOLOR)
     ax.set_xlim(0, dmap.width)
@@ -180,6 +234,7 @@ def plot_segments_on_density(
     marker_style: str = "o",
     marker_color: str = "yellow",
     figsize: tuple[int, int] = (12, 12),
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> None:
     """Dessine des segments sur la density map et sauvegarde en PNG.
 
@@ -195,6 +250,7 @@ def plot_segments_on_density(
         marker_style: Style de marqueur ("o", "x", "+").
         marker_color: Couleur des marqueurs.
         figsize: Taille de la figure en pouces.
+        bbox: Bounding box métrique (x_min, y_min, x_max, y_max) pour zoomer.
     """
     fig, ax = plt.subplots(figsize=figsize, facecolor=_FACECOLOR)
     _ax_background(ax, dmap)
@@ -209,8 +265,9 @@ def plot_segments_on_density(
             c, r = metric_to_pixel(mx, my, dmap.x_min, dmap.y_min,
                                    dmap.resolution, dmap.height)
             ax.plot(c, r, marker_style, color=marker_color,
-                    markersize=6, markeredgewidth=1.5)
+                    markersize=_MARKER_SIZE, markeredgewidth=1.0)
 
+    _apply_bbox_zoom(ax, dmap, bbox)
     ax.set_title(title, color="white", fontsize=13, pad=6)
     _save_fig(fig, output_path)
 
@@ -224,6 +281,7 @@ def plot_comparison(
     output_path: Path,
     color_before: str = "#00FF00",
     color_after: str = "white",
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> None:
     """Figure 1×2 : avant (gauche) / après (droite) sur la même density map.
 
@@ -236,14 +294,16 @@ def plot_comparison(
         output_path: Chemin de sortie.
         color_before: Couleur colonne gauche.
         color_after: Couleur colonne droite.
+        bbox: Bounding box métrique pour zoomer les deux panneaux.
     """
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(24, 12), facecolor=_FACECOLOR)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(30, 15), facecolor=_FACECOLOR)
     for ax, segs, title, color in (
         (ax1, segs_before, title_before, color_before),
         (ax2, segs_after, title_after, color_after),
     ):
         _ax_background(ax, dmap)
         _draw_segs(ax, segs, dmap, color=color)
+        _apply_bbox_zoom(ax, dmap, bbox)
         ax.set_title(title, color="white", fontsize=13, pad=6)
     plt.tight_layout()
     _save_fig(fig, output_path)
@@ -351,7 +411,7 @@ def step0_preprocessing(
     cfg: ScanConfig,
     output_dir: Path,
 ) -> tuple[np.ndarray, float, float]:
-    """Lit, downsample, SOR, détecte sol/plafond, filtre verticalement.
+    """Lit, downsample, SOR, détecte sol/plafond (robuste RTC360), filtre.
 
     Returns:
         ``(points_filtered, z_floor, z_ceiling)``
@@ -372,40 +432,29 @@ def step0_preprocessing(
     points = remove_statistical_outliers(points, cfg_pre.sor_k_neighbors, cfg_pre.sor_std_ratio)
     print(f"  Après SOR             : {len(points):>12,}")
 
-    # Sol / plafond
-    z_floor_hint, z_ceiling_hint = detect_floor_rdc(points)
+    # Sol / plafond — algorithme robuste basé sur l'empreinte XY
     cfg_fc = cfg.floor_ceiling
-    margin = 0.30
-
-    mask_f = (points[:, 2] >= z_floor_hint - margin) & (points[:, 2] <= z_floor_hint + margin)
-    pts_f = points[mask_f]
-    z_floor = detect_floor(
-        pts_f,
-        distance_threshold=cfg_fc.ransac_distance,
-        num_iterations=cfg_fc.ransac_iterations,
-        normal_tolerance_deg=cfg_fc.normal_tolerance_deg,
-    )[0] if len(pts_f) >= 3 else z_floor_hint
-
-    mask_c = (points[:, 2] >= z_ceiling_hint - margin) & (points[:, 2] <= z_ceiling_hint + margin)
-    pts_c = points[mask_c]
-    z_ceiling = detect_ceiling(
-        pts_c,
-        z_floor,
-        distance_threshold=cfg_fc.ransac_distance,
-        num_iterations=cfg_fc.ransac_iterations,
-        normal_tolerance_deg=cfg_fc.normal_tolerance_deg,
-    )[0] if len(pts_c) >= 3 else z_ceiling_hint
+    z_floor, z_ceiling, info = detect_floor_ceiling_robust(
+        points,
+        min_height=2.20,
+        max_height=4.00,
+    )
 
     print(f"  Altitude sol          :  {z_floor:+.3f} m")
     print(f"  Altitude plafond      :  {z_ceiling:+.3f} m")
-    print(f"  Hauteur sous plafond  :  {z_ceiling - z_floor:.2f} m")
+    print(f"  Hauteur sous plafond  :  {info['height']:.2f} m")
+    print(f"  Hauteur du scanner    :  {info['scanner_height']:.2f} m au-dessus du sol")
+    peaks_str = ", ".join(
+        f"{z:+.2f}m ({fp:.0f}m²)" for z, fp in info["all_peaks"]
+    )
+    print(f"  Pics Z détectés       :  {peaks_str}")
 
     # Filtrage vertical
     points = filter_vertical_range(points, z_floor, z_ceiling)
     print(f"  Après filtrage vert.  : {len(points):>12,}")
 
-    # Image histogramme Z
-    _plot_z_histogram(points_raw, z_floor, z_ceiling, output_dir / "00_nuage_stats.png")
+    # Image histogramme Z avec tous les pics annotés
+    _plot_z_histogram(points_raw, z_floor, z_ceiling, info, output_dir / "00_nuage_stats.png")
     print(f"  Temps : {time.monotonic()-t0:.1f} s")
     return points, z_floor, z_ceiling
 
@@ -414,17 +463,62 @@ def _plot_z_histogram(
     points: np.ndarray,
     z_floor: float,
     z_ceiling: float,
+    info: dict,
     output_path: Path,
 ) -> None:
-    fig, ax = plt.subplots(figsize=(10, 5), facecolor=_FACECOLOR)
+    """Histogramme Z avec annotations de tous les pics détectés.
+
+    Args:
+        points: Nuage brut (avant downsampling).
+        z_floor: Altitude sol retenue.
+        z_ceiling: Altitude plafond retenue.
+        info: Dict retourné par detect_floor_ceiling_robust.
+        output_path: Chemin de sortie du PNG.
+    """
+    fig, ax = plt.subplots(figsize=(12, 5), facecolor=_FACECOLOR)
     ax.set_facecolor(_FACECOLOR)
     z = points[:, 2]
-    ax.hist(z, bins=200, color="#4488FF", alpha=0.8)
-    ax.axvline(z_floor, color="#FF4444", linewidth=2, label=f"Sol : {z_floor:.3f} m")
-    ax.axvline(z_ceiling, color="#44FF44", linewidth=2, label=f"Plafond : {z_ceiling:.3f} m")
+    ax.hist(z, bins=300, color="#4488FF", alpha=0.7)
+
+    # Marquer tous les pics en gris
+    for z_peak, fp in info.get("all_peaks", []):
+        is_floor = abs(z_peak - z_floor) < 0.05
+        is_ceil = abs(z_peak - z_ceiling) < 0.05
+        if is_floor or is_ceil:
+            continue  # traités après
+        ax.axvline(z_peak, color="#888888", linewidth=1, linestyle="--")
+        ax.text(
+            z_peak, ax.get_ylim()[1] * 0.5,
+            f"{fp:.0f}m²", color="#AAAAAA", fontsize=7,
+            ha="center", va="bottom", rotation=90,
+        )
+
+    # Sol en rouge
+    fp_floor = info.get("floor_footprint", 0.0)
+    ax.axvline(z_floor, color="#FF4444", linewidth=2,
+               label=f"Sol : {z_floor:+.3f} m  ({fp_floor:.0f} m²)")
+
+    # Plafond en vert
+    fp_ceil = info.get("ceiling_footprint", 0.0)
+    ax.axvline(z_ceiling, color="#44FF44", linewidth=2,
+               label=f"Plafond : {z_ceiling:+.3f} m  ({fp_ceil:.0f} m²)")
+
+    # Annotations empreinte sol/plafond
+    y_max = ax.get_ylim()[1]
+    ax.text(z_floor, y_max * 0.92, f"{fp_floor:.0f} m²",
+            color="#FF4444", fontsize=8, ha="center", va="top")
+    ax.text(z_ceiling, y_max * 0.92, f"{fp_ceil:.0f} m²",
+            color="#44FF44", fontsize=8, ha="center", va="top")
+
+    h = info.get("height", z_ceiling - z_floor)
+    sc = info.get("scanner_height", abs(z_floor))
     ax.set_xlabel("Z (m)", color="white")
     ax.set_ylabel("Nb points", color="white")
-    ax.set_title(f"Distribution Z  ({len(points):,} points)", color="white", fontsize=13)
+    ax.set_title(
+        f"Distribution Z  ({len(points):,} pts)  |  "
+        f"H={h:.2f} m  |  Scanner à {sc:.2f} m du sol",
+        color="white", fontsize=12,
+    )
     ax.tick_params(colors="white")
     ax.legend(facecolor="#222222", labelcolor="white", fontsize=10)
     ax.spines[:].set_color("#555555")
@@ -530,6 +624,7 @@ def step2_hough(
     binary_maps: dict[str, np.ndarray],
     cfg: ScanConfig,
     output_dir: Path,
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> tuple[dict[str, list[DetectedSegment]], list[DetectedSegment]]:
     """Détection Hough sur chaque slice.
 
@@ -569,6 +664,7 @@ def step2_hough(
         f"02 — Hough brut  [{ref_label}]  |  {len(segs_ref)} segments",
         output_dir / "02_hough_brut.png",
         colors="#00FF00",
+        bbox=bbox,
     )
     print(f"  Temps : {time.monotonic()-t0:.1f} s")
     return segs_by_slice, all_segs
@@ -583,6 +679,7 @@ def step3_multifilter(
     density_maps: dict[str, DensityMapResult],
     cfg: ScanConfig,
     output_dir: Path,
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> list[DetectedSegment]:
     """Filtre multi-slice : garde les murs, élimine le mobilier.
 
@@ -615,6 +712,7 @@ def step3_multifilter(
     _ax_background(ax, dmap_ref)
     _draw_segs(ax, wall_segs, dmap_ref, color="#FFFF00")
     _draw_segs(ax, furniture_segs, dmap_ref, color="#FF0000", linestyle="--", alpha=0.6)
+    _apply_bbox_zoom(ax, dmap_ref, bbox)
 
     yellow_patch = mpatches.Patch(color="#FFFF00", label=f"Murs ({len(wall_segs)})")
     red_patch = mpatches.Patch(color="#FF0000", label=f"Mobilier ({len(furniture_segs)})")
@@ -636,6 +734,7 @@ def step4_microfusion(
     dmap_ref: DensityMapResult,
     cfg: ScanConfig,
     output_dir: Path,
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> list[DetectedSegment]:
     """Fusion avec gap ≤ 5 cm.
 
@@ -646,16 +745,18 @@ def step4_microfusion(
     t0 = time.monotonic()
     cfg_sf = cfg.segment_fusion
     fused = fuse_collinear_segments(wall_segs, cfg_sf.angle_tolerance_deg,
-                                    cfg_sf.perpendicular_dist, max_gap=0.05)
+                                    cfg_sf.perpendicular_dist, max_gap=0.05,
+                                    verbose=True)
     n_fused = len(wall_segs) - len(fused)
     print(f"  Avant  : {len(wall_segs)}")
     print(f"  Après  : {len(fused)}  (-{n_fused} fusions)")
 
     plot_segments_on_density(
         dmap_ref, fused,
-        f"04 — Micro-fusion  |  {len(wall_segs)} → {len(fused)} segments",
+        f"04 — Micro-fusion  |  {len(wall_segs)} -> {len(fused)} segments",
         output_dir / "04_micro_fusion.png",
         colors="#00FFFF",
+        bbox=bbox,
     )
     print(f"  Temps : {time.monotonic()-t0:.1f} s")
     return fused
@@ -670,6 +771,7 @@ def step5_cleanup(
     dmap_ref: DensityMapResult,
     cfg: ScanConfig,
     output_dir: Path,
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> list[DetectedSegment]:
     """Supprime les segments courts (< min_segment_length).
 
@@ -693,12 +795,13 @@ def step5_cleanup(
     _ax_background(ax, dmap_ref)
     _draw_segs(ax, kept, dmap_ref, color="white")
     _draw_segs(ax, removed, dmap_ref, color="red", linestyle="--", alpha=0.7)
+    _apply_bbox_zoom(ax, dmap_ref, bbox)
 
     w_patch = mpatches.Patch(color="white", label=f"Gardés ({len(kept)})")
     r_patch = mpatches.Patch(color="red", label=f"Supprimés ({len(removed)})")
     ax.legend(handles=[w_patch, r_patch], loc="upper right",
               facecolor="#222222", labelcolor="white", fontsize=10)
-    ax.set_title(f"05 — Cleanup  |  {len(segs)} → {len(kept)} segments",
+    ax.set_title(f"05 — Cleanup  |  {len(segs)} -> {len(kept)} segments",
                  color="white", fontsize=13, pad=6)
     _save_fig(fig, output_dir / "05_cleanup.png")
     print(f"  Temps : {time.monotonic()-t0:.1f} s")
@@ -714,6 +817,7 @@ def step6_regularization(
     dmap_ref: DensityMapResult,
     cfg: ScanConfig,
     output_dir: Path,
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> tuple[list[DetectedSegment], list[float]]:
     """Snap angulaire sur les directions dominantes.
 
@@ -749,6 +853,7 @@ def step6_regularization(
         ax.plot([cx - ux, cx + ux], [cy - uy, cy + uy],
                 color="#FF8800", linewidth=1, linestyle="--", alpha=0.6)
 
+    _apply_bbox_zoom(ax, dmap_ref, bbox)
     ax.set_title(
         f"06 — Régularisation  |  {len(regularized)} seg  |  "
         f"directions : {[f'{a:.1f}°' for a in angles_deg]}",
@@ -796,6 +901,7 @@ def step7_pairing(
     dmap_ref: DensityMapResult,
     cfg: ScanConfig,
     output_dir: Path,
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> tuple[list[Segment], list[FacePair], list[Segment]]:
     """Apparie les faces de murs sans calculer de médiane.
 
@@ -842,6 +948,7 @@ def step7_pairing(
         f"07 — Pairing  |  {len(face_pairs)} paires  {len(unpaired)} simples",
         output_dir / "07_pairing.png",
         colors=colors_pair,
+        bbox=bbox,
     )
 
     colors_thick = generate_thickness_colors(all_wp_segs, face_pairs)
@@ -850,6 +957,7 @@ def step7_pairing(
         f"07 — Pairing par épaisseur  |  {len(face_pairs)} paires",
         output_dir / "07_pairing_thickness.png",
         colors=colors_thick,
+        bbox=bbox,
     )
     print(f"  Temps : {time.monotonic()-t0:.1f} s")
     return pairing_segs, face_pairs, unpaired
@@ -864,6 +972,7 @@ def step8_snap(
     dmap_ref: DensityMapResult,
     output_dir: Path,
     snap_tolerance: float = 0.03,
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> tuple[list[DetectedSegment], list[tuple[float, float]]]:
     """Snap des extrémités proches.
 
@@ -907,6 +1016,7 @@ def step8_snap(
         markers=snap_pts_dedup,
         marker_style="o",
         marker_color="yellow",
+        bbox=bbox,
     )
     print(f"  Temps : {time.monotonic()-t0:.1f} s")
     return snapped, snap_pts_dedup
@@ -917,6 +1027,7 @@ def step9_corners(
     dmap_ref: DensityMapResult,
     output_dir: Path,
     max_extension: float = 0.08,
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> tuple[list[DetectedSegment], list[tuple[float, float]]]:
     """Fermeture de coins.
 
@@ -957,6 +1068,7 @@ def step9_corners(
         markers=corner_pts_dedup,
         marker_style="x",
         marker_color="red",
+        bbox=bbox,
     )
     print(f"  Temps : {time.monotonic()-t0:.1f} s")
     return closed, corner_pts_dedup
@@ -973,6 +1085,7 @@ def step10_final(
     dmap_ref: DensityMapResult,
     output_dir: Path,
     output_dxf: Path,
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> None:
     """Export DXF et images finales.
 
@@ -1014,6 +1127,7 @@ def step10_final(
         f"10 — Final  |  {len(final_segs)} segments  {len(face_pairs)} paires",
         output_dir / "10_final.png",
         colors=colors_final,
+        bbox=bbox,
     )
 
     plot_comparison(
@@ -1026,6 +1140,7 @@ def step10_final(
         output_dir / "10_final_vs_hough.png",
         color_before="#00FF00",
         color_after="white",
+        bbox=bbox,
     )
     print(f"  DXF exporté : {output_dxf.name}")
     print(f"  Temps : {time.monotonic()-t0:.1f} s")
@@ -1198,11 +1313,24 @@ def run_debug_pipeline(input_path: Path, output_dir: Path) -> None:
         print(f"  [ERREUR étape 2] {exc}")
         return
 
+    # Calculer la bbox utile depuis les segments Hough bruts et regénérer l'image zoomée
+    bbox = compute_useful_bbox(hough_all)
+    ref_label = "high" if "high" in density_maps else next(iter(density_maps))
+    dmap_ref_hough = density_maps[ref_label]
+    segs_ref_hough = segs_by_slice.get(ref_label, [])
+    plot_segments_on_density(
+        dmap_ref_hough, segs_ref_hough,
+        f"02 — Hough brut  [{ref_label}]  |  {len(segs_ref_hough)} segments",
+        output_dir / "02_hough_brut.png",
+        colors="#00FF00",
+        bbox=bbox,
+    )
+
     # ------------------------------------------------------------------
     # Étape 3 — Multi-slice filter
     # ------------------------------------------------------------------
     try:
-        wall_segs = step3_multifilter(segs_by_slice, density_maps, cfg, output_dir)
+        wall_segs = step3_multifilter(segs_by_slice, density_maps, cfg, output_dir, bbox=bbox)
         stats["seg_steps"].append(("Multi-slice filter", len(wall_segs)))
     except Exception as exc:
         print(f"  [ERREUR étape 3] {exc}")
@@ -1212,7 +1340,7 @@ def run_debug_pipeline(input_path: Path, output_dir: Path) -> None:
     # Étape 4 — Micro-fusion
     # ------------------------------------------------------------------
     try:
-        micro_fused = step4_microfusion(wall_segs, dmap_ref, cfg, output_dir)
+        micro_fused = step4_microfusion(wall_segs, dmap_ref, cfg, output_dir, bbox=bbox)
         stats["seg_steps"].append(("Micro-fusion (5cm)", len(micro_fused)))
     except Exception as exc:
         print(f"  [ERREUR étape 4] {exc}")
@@ -1222,7 +1350,7 @@ def run_debug_pipeline(input_path: Path, output_dir: Path) -> None:
     # Étape 5 — Cleanup
     # ------------------------------------------------------------------
     try:
-        cleaned = step5_cleanup(micro_fused, dmap_ref, cfg, output_dir)
+        cleaned = step5_cleanup(micro_fused, dmap_ref, cfg, output_dir, bbox=bbox)
         stats["seg_steps"].append(("Nettoyage parasites", len(cleaned)))
     except Exception as exc:
         print(f"  [ERREUR étape 5] {exc}")
@@ -1232,7 +1360,9 @@ def run_debug_pipeline(input_path: Path, output_dir: Path) -> None:
     # Étape 6 — Régularisation
     # ------------------------------------------------------------------
     try:
-        regularized, dominant_angles = step6_regularization(cleaned, dmap_ref, cfg, output_dir)
+        regularized, dominant_angles = step6_regularization(
+            cleaned, dmap_ref, cfg, output_dir, bbox=bbox
+        )
         stats["seg_steps"].append(("Régularisation", len(regularized)))
     except Exception as exc:
         print(f"  [ERREUR étape 6] {exc}")
@@ -1244,7 +1374,7 @@ def run_debug_pipeline(input_path: Path, output_dir: Path) -> None:
     # ------------------------------------------------------------------
     try:
         pairing_segs, face_pairs, unpaired_segs = step7_pairing(
-            regularized, dmap_ref, cfg, output_dir
+            regularized, dmap_ref, cfg, output_dir, bbox=bbox
         )
         stats["seg_steps"].append(("Face pairing", len(regularized)))
         thicknesses = [fp.thickness for fp in face_pairs]
@@ -1268,9 +1398,9 @@ def run_debug_pipeline(input_path: Path, output_dir: Path) -> None:
     # Étapes 8 & 9 — Snap + Corners (sur les DetectedSegment)
     # ------------------------------------------------------------------
     try:
-        snapped, snap_pts = step8_snap(regularized, dmap_ref, output_dir)
+        snapped, snap_pts = step8_snap(regularized, dmap_ref, output_dir, bbox=bbox)
         stats["seg_steps"].append((f"Snap ({len(snap_pts)} pts)", len(snapped)))
-        closed, corner_pts = step9_corners(snapped, dmap_ref, output_dir)
+        closed, corner_pts = step9_corners(snapped, dmap_ref, output_dir, bbox=bbox)
         stats["seg_steps"].append((f"Corners ({len(corner_pts)} coins)", len(closed)))
         final_segs = closed
     except Exception as exc:
@@ -1282,7 +1412,7 @@ def run_debug_pipeline(input_path: Path, output_dir: Path) -> None:
     # ------------------------------------------------------------------
     output_dxf = output_dir / "plan.dxf"
     try:
-        step10_final(final_segs, face_pairs, high_segs, dmap_ref, output_dir, output_dxf)
+        step10_final(final_segs, face_pairs, high_segs, dmap_ref, output_dir, output_dxf, bbox=bbox)
     except Exception as exc:
         print(f"  [ERREUR étape 10] {exc}")
 

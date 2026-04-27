@@ -233,11 +233,11 @@ class PairingConfig:
     angle_tolerance_deg: float = 3.0
     min_distance: float = 0.04
     max_distance: float = 0.30
-    min_overlap_abs: float = 0.30
-    min_overlap_ratio: float = 0.40
+    min_overlap_abs: float = 0.15
+    min_overlap_ratio: float = 0.30
     corridor_margin: float = 0.02
     typical_wall_thickness: float = 0.15
-    min_segment_length: float = 0.20
+    min_segment_length: float = 0.10
     corridor_intersection_threshold: float = 0.05
 
 

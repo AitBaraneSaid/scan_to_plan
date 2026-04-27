@@ -26,7 +26,7 @@ hough:
   max_line_gap: 10
 segment_fusion:
   angle_tolerance_deg: 3.0
-  perpendicular_dist: 0.05
+  perpendicular_dist: 0.015
   max_gap: 0.1
 regularization:
   snap_tolerance_deg: 5.0
@@ -40,7 +40,7 @@ wall_pairing:
   min_distance: 0.04
   max_distance: 0.30
   min_overlap_abs: 0.10
-  min_overlap_ratio: 0.20
+  min_overlap_ratio: 0.30
   corridor_margin: 0.02
   typical_wall_thickness: 0.15
   min_segment_length: 0.10
