@@ -1,20 +1,30 @@
-"""Détection du sol et du plafond par RANSAC avec contrainte d'horizontalité."""
+"""Détection robuste du sol et du plafond pour scans RTC360 multi-étage.
+
+Stratégie : le sol et le plafond sont les pics Z avec le plus de points.
+Les surfaces horizontales etendues (dalles, sols, plafonds) produisent les
+pics les plus denses dans l'histogramme Z. On ne se fie PAS au hull_area
+qui est trompeur pour les plafonds vus de biais par le scanner.
+"""
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass, field
 
 import numpy as np
+from scipy.ndimage import gaussian_filter1d
+from scipy.signal import find_peaks
 
 logger = logging.getLogger(__name__)
 
 _MAX_RANSAC_ATTEMPTS = 5
-
-# Hauteur minimale plausible sous plafond (m)
 _MIN_CEILING_HEIGHT_M = 2.0
-# Hauteur maximale plausible sous plafond (m)
 _MAX_CEILING_HEIGHT_M = 6.0
 
+
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
 
 class NoFloorDetectedError(Exception):
     """Levée quand aucun plan horizontal ne peut être détecté comme sol."""
@@ -24,84 +34,350 @@ class NoCeilingDetectedError(Exception):
     """Levée quand aucun plan horizontal ne peut être détecté comme plafond."""
 
 
-def detect_floor_rdc(
+# ---------------------------------------------------------------------------
+# Structures de données
+# ---------------------------------------------------------------------------
+
+@dataclass
+class HorizontalLevel:
+    """Un niveau horizontal détecté dans le nuage."""
+
+    z: float
+    point_count: int
+    histogram_height: float
+    role: str = "unknown"
+
+
+@dataclass
+class FloorCeiling:
+    """Un etage = une paire (sol, plafond)."""
+
+    floor_z: float
+    ceiling_z: float
+    height: float
+    floor_level: HorizontalLevel
+    ceiling_level: HorizontalLevel
+    score: float = 0.0
+
+
+@dataclass
+class BuildingStructure:
+    """Structure complete du batiment."""
+
+    levels: list[HorizontalLevel]
+    floors: list[FloorCeiling]
+    num_floors: int
+
+    def select(self, index: int = 0) -> FloorCeiling:
+        """Retourne l'etage demande (0=RDC, 1=R+1, -1=dernier).
+
+        Args:
+            index: Indice de l'etage (0-based, negatifs supportes).
+
+        Returns:
+            L'etage selectionne. Tombe sur l'etage 0 si hors bornes.
+        """
+        if index < 0:
+            index = self.num_floors + index
+        if index < 0 or index >= self.num_floors:
+            logger.warning(
+                "Etage %d demande, %d disponible(s). Fallback sur etage 0.",
+                index,
+                self.num_floors,
+            )
+            index = 0
+        return self.floors[index]
+
+
+# ---------------------------------------------------------------------------
+# Nouvelle logique : point_count comme critere
+# ---------------------------------------------------------------------------
+
+def detect_all_levels(
     points: np.ndarray,
-    bin_size: float = 0.10,
-    min_floor_height_m: float = _MIN_CEILING_HEIGHT_M,
-    max_floor_height_m: float = _MAX_CEILING_HEIGHT_M,
-) -> tuple[float, float]:
-    """Détecte automatiquement le sol RDC et le plafond via histogramme Z.
+    bin_size: float = 0.02,
+    sigma_bins: int = 5,
+    min_prominence_ratio: float = 0.02,
+    min_peak_distance_m: float = 0.40,
+    slice_half_thickness: float = 0.05,
+    min_point_ratio: float = 0.001,
+) -> list[HorizontalLevel]:
+    """Detecte tous les niveaux horizontaux significatifs.
 
-    Analyse la distribution des points par tranche Z de ``bin_size`` mètres.
-    Les pics de densité correspondent aux surfaces horizontales (dalles, sols,
-    plafonds). Le sol RDC est le pic le plus bas, le plafond est le prochain
-    pic situé entre ``min_floor_height_m`` et ``max_floor_height_m`` au-dessus.
-
-    Utile quand le nuage contient plusieurs étages ou un repère Z absolu
-    (altitude NGF) : évite de passer manuellement ``--floor-z`` / ``--ceiling-z``.
+    Le critere principal est le NOMBRE DE POINTS dans chaque pic Z.
+    Les surfaces horizontales etendues (sols, plafonds) produisent les pics
+    les plus denses dans l'histogramme Z.
 
     Args:
-        points: Array (N, 3) float64.
-        bin_size: Largeur de chaque tranche Z pour l'histogramme (mètres).
-        min_floor_height_m: Hauteur minimale plausible entre sol et plafond (m).
-        max_floor_height_m: Hauteur maximale plausible entre sol et plafond (m).
+        points: (N, 3) coordonnees XYZ.
+        bin_size: Largeur des bins de l'histogramme (metres).
+        sigma_bins: Ecart-type du lissage gaussien (en nombre de bins).
+        min_prominence_ratio: Prominence minimale du pic (ratio du max).
+        min_peak_distance_m: Distance minimale entre deux pics (metres).
+        slice_half_thickness: Demi-epaisseur de la tranche pour compter
+            les points (metres).
+        min_point_ratio: Ratio minimum de points pour garder un pic
+            (0.005 = 0.5% du total).
 
     Returns:
-        ``(z_floor, z_ceiling)`` — altitudes absolues du sol RDC et du plafond
-        le plus probable (mètres).
-
-    Raises:
-        NoFloorDetectedError: Si aucun pic de sol ne peut être identifié.
-        NoCeilingDetectedError: Si aucun plafond plausible n'est trouvé au-dessus
-            du sol détecté.
+        Liste de HorizontalLevel tries par Z croissant.
     """
-    from scipy.signal import find_peaks
+    z = points[:, 2]
+    n_total = len(z)
 
-    z = points[:, 2].astype(np.float32)
-    z_min = float(np.floor(z.min() / bin_size) * bin_size)
-    z_max = float(np.ceil(z.max() / bin_size) * bin_size)
-    bins = np.arange(z_min, z_max + bin_size, bin_size)
-    counts, edges = np.histogram(z, bins=bins)
+    bins = np.arange(z.min() - bin_size, z.max() + 2 * bin_size, bin_size)
+    hist, edges = np.histogram(z, bins=bins)
     centers = (edges[:-1] + edges[1:]) / 2.0
 
-    if counts.max() == 0:
-        raise NoFloorDetectedError("Histogramme Z vide — nuage de points vide.")
+    # Padding de zeros pour que find_peaks detecte les pics aux extremites.
+    # Le sol est souvent le pic le PLUS BAS de la distribution — sans padding,
+    # find_peaks ne le trouve pas (il n'y a rien a gauche pour definir la prominence).
+    pad = int(min_peak_distance_m / bin_size) + 1
+    padded = np.concatenate([np.zeros(pad), hist.astype(float), np.zeros(pad)])
+    padded_smooth = gaussian_filter1d(padded, sigma=sigma_bins)
 
-    # Détecter les pics (planchers / plafonds) avec une proéminence suffisante
-    peaks, _ = find_peaks(counts, prominence=counts.max() * 0.04, distance=int(0.5 / bin_size))
+    min_distance_bins = max(1, int(min_peak_distance_m / bin_size))
+    peaks_padded, _ = find_peaks(
+        padded_smooth,
+        height=padded_smooth.max() * min_prominence_ratio,
+        prominence=padded_smooth.max() * min_prominence_ratio,
+        distance=min_distance_bins,
+    )
+    # Retranslater les indices en enlevant le padding
+    peaks_idx = peaks_padded - pad
+    # Garder uniquement les indices valides (dans [0, len(hist)-1])
+    peaks_idx = peaks_idx[(peaks_idx >= 0) & (peaks_idx < len(hist))]
+    hist_smooth = padded_smooth[pad:pad + len(hist)]
 
-    if len(peaks) == 0:
-        raise NoFloorDetectedError(
-            "Aucun pic de densité Z détecté. Le nuage est peut-être trop bruité."
+    levels: list[HorizontalLevel] = []
+    for idx in peaks_idx:
+        z_peak = float(centers[idx])
+        hist_height = float(hist_smooth[idx])
+
+        mask = np.abs(z - z_peak) < slice_half_thickness
+        n_pts = int(mask.sum())
+
+        if n_pts < n_total * min_point_ratio:
+            continue
+
+        levels.append(HorizontalLevel(
+            z=z_peak,
+            point_count=n_pts,
+            histogram_height=hist_height,
+        ))
+
+    levels.sort(key=lambda lv: lv.z)
+
+    logger.info("Niveaux detectes : %d", len(levels))
+    for lv in levels:
+        pct = 100.0 * lv.point_count / n_total
+        logger.info("  Z=%+.3fm  %d pts (%.1f%%)", lv.z, lv.point_count, pct)
+
+    return levels
+
+
+def identify_floors(
+    levels: list[HorizontalLevel],
+    min_height: float = 2.20,
+    max_height: float = 3.80,
+) -> list[FloorCeiling]:
+    """Identifie les etages valides parmi les niveaux detectes.
+
+    Score = point_count du sol + point_count du plafond.
+    Les vraies dalles (sol/plafond) ont le plus de points.
+    Selection gloutonne par score decroissant.
+
+    Args:
+        levels: Niveaux detectes, tries par Z.
+        min_height: Hauteur minimale d'un etage valide (metres).
+        max_height: Hauteur maximale — 3.80 m pour batiments anciens
+            nord-africains ou europeens avec hauts plafonds.
+
+    Returns:
+        Liste de FloorCeiling tries du plus bas au plus haut.
+    """
+    if len(levels) < 2:
+        logger.warning("Moins de 2 niveaux — impossible d'identifier un etage.")
+        return []
+
+    # Construire toutes les paires valides
+    candidates: list[tuple[int, int, float, int]] = []
+    for i in range(len(levels)):
+        for j in range(i + 1, len(levels)):
+            h = levels[j].z - levels[i].z
+            if min_height <= h <= max_height:
+                score = levels[i].point_count + levels[j].point_count
+                candidates.append((i, j, h, score))
+
+    if not candidates:
+        logger.warning(
+            "Aucune paire avec hauteur dans [%.2f, %.2f] m. "
+            "Fallback : premier et dernier niveau.",
+            min_height, max_height,
+        )
+        h = levels[-1].z - levels[0].z
+        levels[0].role = "floor"
+        levels[-1].role = "ceiling"
+        return [FloorCeiling(
+            floor_z=levels[0].z,
+            ceiling_z=levels[-1].z,
+            height=h,
+            floor_level=levels[0],
+            ceiling_level=levels[-1],
+            score=0,
+        )]
+
+    # Filtrer les paires a score trop faible (artefacts, sous-sols, dalles fines).
+    # Une paire avec score < 25% du meilleur score est probablement un artefact.
+    best_score = max(c[3] for c in candidates)
+    min_score = best_score * 0.25
+    candidates = [c for c in candidates if c[3] >= min_score]
+
+    # Appariement par plafond, avec niveaux partages.
+    #
+    # Dans un batiment multi-etage, la dalle entre RDC et R+1 est a la fois
+    # le plafond du RDC ET le sol du R+1. On autorise donc un niveau a etre
+    # utilise comme PLAFOND d'un etage ET comme SOL d'un autre.
+    #
+    # Contrainte unique : un niveau ne peut etre SOL que d'un seul etage,
+    # et ne peut etre PLAFOND que d'un seul etage.
+    #
+    # Pour chaque plafond (du plus dense au moins dense), on choisit le meilleur
+    # sol disponible (le plus de points parmi les non-utilises comme sol).
+    used_as_floor: set[int] = set()
+    used_as_ceiling: set[int] = set()
+    floors: list[FloorCeiling] = []
+
+    # Pour chaque plafond, liste des sols candidats
+    by_ceiling: dict[int, list[tuple[int, int, float, int]]] = {}
+    for i, j, h, score in candidates:
+        by_ceiling.setdefault(j, []).append((i, j, h, score))
+
+    # Traiter les plafonds du plus dense au moins dense
+    plafonds_tries = sorted(by_ceiling.keys(), key=lambda j: levels[j].point_count, reverse=True)
+    for j in plafonds_tries:
+        if j in used_as_ceiling:
+            continue
+        # Parmi les sols, choisir le plus dense (score max = sol_pts + plafond_pts,
+        # le plafond_pts est identique pour tous, donc trier par score = trier par sol_pts)
+        paires = sorted(by_ceiling[j], key=lambda c: c[3], reverse=True)
+        for ci, cj, ch, cs in paires:
+            if ci in used_as_floor:
+                continue
+            used_as_floor.add(ci)
+            used_as_ceiling.add(cj)
+            levels[ci].role = "floor"
+            levels[cj].role = "ceiling"
+            floors.append(FloorCeiling(
+                floor_z=levels[ci].z,
+                ceiling_z=levels[cj].z,
+                height=ch,
+                floor_level=levels[ci],
+                ceiling_level=levels[cj],
+                score=cs,
+            ))
+            break
+
+    floors.sort(key=lambda f: f.floor_z)
+
+    for lv in levels:
+        if lv.role == "unknown":
+            lv.role = "intermediate"
+
+    logger.info("Etages identifies : %d", len(floors))
+    for idx, fl in enumerate(floors):
+        logger.info(
+            "  Etage %d: Z=[%+.2f, %+.2f]  h=%.2f m  score=%d pts",
+            idx, fl.floor_z, fl.ceiling_z, fl.height, fl.score,
         )
 
-    # Sol RDC = pic le plus bas
-    floor_peak_idx = peaks[0]
-    z_floor = float(centers[floor_peak_idx])
+    return floors
+
+
+def detect_building_structure(
+    points: np.ndarray,
+    min_height: float = 2.20,
+    max_height: float = 3.80,
+) -> BuildingStructure:
+    """Point d'entree : detecte la structure complete du batiment.
+
+    Args:
+        points: (N, 3) coordonnees XYZ.
+        min_height: Hauteur minimale d'etage plausible (metres).
+        max_height: Hauteur maximale (3.80 m pour batiments anciens).
+
+    Returns:
+        BuildingStructure avec les etages tries du bas vers le haut.
+    """
+    levels = detect_all_levels(points)
+    floors = identify_floors(levels, min_height=min_height, max_height=max_height)
+
+    structure = BuildingStructure(
+        levels=levels,
+        floors=floors,
+        num_floors=len(floors),
+    )
+
+    if structure.num_floors == 0:
+        logger.error("AUCUN ETAGE DETECTE")
+    elif structure.num_floors > 1:
+        logger.info("Batiment MULTI-ETAGE : %d etages", structure.num_floors)
+
+    return structure
+
+
+def filter_points_by_floor(
+    points: np.ndarray,
+    floor_z: float,
+    ceiling_z: float,
+    margin: float = 0.10,
+) -> np.ndarray:
+    """Ne garde que les points d'un seul etage.
+
+    Args:
+        points: (N, 3) coordonnees XYZ.
+        floor_z: Altitude du sol (metres).
+        ceiling_z: Altitude du plafond (metres).
+        margin: Marge ajoutee de chaque cote (metres).
+
+    Returns:
+        (M, 3) points dans la tranche [floor_z - margin, ceiling_z + margin].
+    """
+    z = points[:, 2]
+    mask = (z >= floor_z - margin) & (z <= ceiling_z + margin)
+    filtered = points[mask]
     logger.info(
-        "Sol RDC détecté par histogramme Z : %.3f m (%d pics trouvés).",
-        z_floor,
-        len(peaks),
+        "Filtrage etage Z=[%+.2f, %+.2f] : %d -> %d pts (%.0f%%)",
+        floor_z, ceiling_z,
+        len(points), len(filtered),
+        100.0 * len(filtered) / max(1, len(points)),
     )
+    return filtered
 
-    # Plafond = prochain pic entre min_height et max_height au-dessus du sol
-    for p in peaks[1:]:
-        z_candidate = float(centers[p])
-        delta = z_candidate - z_floor
-        if min_floor_height_m <= delta <= max_floor_height_m:
-            logger.info(
-                "Plafond RDC détecté par histogramme Z : %.3f m (delta=%.2f m).",
-                z_candidate,
-                delta,
-            )
-            return z_floor, z_candidate
 
-    raise NoCeilingDetectedError(
-        f"Aucun plafond trouvé entre {min_floor_height_m} m et {max_floor_height_m} m "
-        f"au-dessus du sol détecté à {z_floor:.3f} m. "
-        "Utilisez --floor-z et --ceiling-z pour spécifier manuellement."
-    )
+def compute_slice_heights(floor: FloorCeiling) -> dict[str, float]:
+    """Calcule les hauteurs de slice en Z absolu pour un etage donne.
 
+    - high : 80% de la hauteur → au-dessus des portes (2.10 m) meme pour h=3.10 m
+    - mid  : 40% de la hauteur → coupe standard (~1.24 m pour h=3.10 m)
+    - low  : 20 cm au-dessus du sol
+
+    Args:
+        floor: L'etage pour lequel calculer les hauteurs.
+
+    Returns:
+        Dictionnaire ``{"high": z_abs, "mid": z_abs, "low": z_abs}``.
+    """
+    return {
+        "high": floor.floor_z + floor.height * 0.80,
+        "mid":  floor.floor_z + floor.height * 0.40,
+        "low":  floor.floor_z + 0.20,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Fonctions legacy RANSAC (conservees pour les tests et le pipeline principal)
+# ---------------------------------------------------------------------------
 
 def detect_floor(
     points: np.ndarray,
@@ -110,29 +386,21 @@ def detect_floor(
     num_iterations: int = 1000,
     normal_tolerance_deg: float = 10.0,
 ) -> tuple[float, np.ndarray]:
-    """Détecte le plan du sol par RANSAC avec contrainte d'horizontalité.
-
-    Cherche le plan horizontal (normale ≈ [0, 0, 1]) avec le plus d'inliers.
-    Si le premier plan RANSAC n'est pas horizontal, ses inliers sont retirés
-    et la recherche recommence (jusqu'à ``_MAX_RANSAC_ATTEMPTS`` tentatives).
+    """Detecte le plan du sol par RANSAC avec contrainte d'horizontalite.
 
     Args:
-        points: Array (N, 3) float64 — nuage de points complet.
-        distance_threshold: Distance seuil pour les inliers RANSAC (mètres).
-        ransac_n: Nombre de points minimal pour ajuster le modèle.
-        num_iterations: Nombre d'itérations RANSAC.
-        normal_tolerance_deg: Tolérance angulaire pour qualifier un plan
-            d'horizontal (degrés entre la normale et [0, 0, 1]).
+        points: Array (N, 3) float64.
+        distance_threshold: Distance seuil pour les inliers RANSAC (metres).
+        ransac_n: Nombre de points minimal pour ajuster le modele.
+        num_iterations: Nombre d'iterations RANSAC.
+        normal_tolerance_deg: Tolerance angulaire pour qualifier un plan
+            d'horizontal (degres entre la normale et [0, 0, 1]).
 
     Returns:
-        Tuple (z_floor, inlier_mask) :
-
-        - ``z_floor`` : altitude Z moyenne du sol en mètres.
-        - ``inlier_mask`` : masque booléen (N,) — True pour les points du sol.
+        ``(z_floor, inlier_mask)``
 
     Raises:
-        NoFloorDetectedError: Si aucun plan horizontal n'est trouvé après
-            ``_MAX_RANSAC_ATTEMPTS`` tentatives.
+        NoFloorDetectedError: Si aucun plan horizontal n'est trouve.
 
     Example:
         >>> z_floor, mask = detect_floor(points)
@@ -159,7 +427,6 @@ def detect_floor(
         normal = np.array([a, b, c], dtype=np.float64)
         normal /= np.linalg.norm(normal)
         angle_deg = float(np.degrees(np.arccos(np.clip(abs(normal[2]), 0.0, 1.0))))
-
         global_inliers = remaining_indices[local_inliers]
 
         if angle_deg <= normal_tolerance_deg:
@@ -167,26 +434,19 @@ def detect_floor(
             inlier_mask = np.zeros(len(points), dtype=bool)
             inlier_mask[global_inliers] = True
             logger.info(
-                "Sol détecté (tentative %d) : Z=%.3f m, angle=%.1f°, %d inliers.",
-                attempt + 1,
-                z_floor,
-                angle_deg,
-                len(global_inliers),
+                "Sol detecte (tentative %d) : Z=%.3f m, angle=%.1f deg, %d inliers.",
+                attempt + 1, z_floor, angle_deg, len(global_inliers),
             )
             return z_floor, inlier_mask
 
         logger.debug(
-            "Tentative %d : plan rejeté (angle=%.1f° > %.1f°), %d inliers retirés.",
-            attempt + 1,
-            angle_deg,
-            normal_tolerance_deg,
-            len(local_inliers),
+            "Tentative %d : plan rejete (angle=%.1f deg > %.1f deg), %d inliers retires.",
+            attempt + 1, angle_deg, normal_tolerance_deg, len(local_inliers),
         )
         remaining_indices = np.setdiff1d(remaining_indices, global_inliers)
 
     raise NoFloorDetectedError(
-        f"Aucun plan horizontal détecté après {_MAX_RANSAC_ATTEMPTS} tentatives. "
-        "Vérifiez la qualité du scan ou augmentez normal_tolerance_deg."
+        f"Aucun plan horizontal detecte apres {_MAX_RANSAC_ATTEMPTS} tentatives."
     )
 
 
@@ -199,30 +459,22 @@ def detect_ceiling(
     num_iterations: int = 1000,
     normal_tolerance_deg: float = 10.0,
 ) -> tuple[float, np.ndarray]:
-    """Détecte le plan du plafond par RANSAC au-dessus d'une hauteur minimale.
-
-    Filtre les points avec Z > floor_z + min_height avant de lancer RANSAC,
-    puis applique la même logique d'horizontalité que ``detect_floor``.
+    """Detecte le plan du plafond par RANSAC au-dessus d'une hauteur minimale.
 
     Args:
-        points: Array (N, 3) float64 — nuage de points complet.
-        floor_z: Altitude du sol détecté (mètres).
-        min_height: Hauteur minimale du plafond au-dessus du sol (mètres).
-        distance_threshold: Distance seuil pour les inliers RANSAC (mètres).
-        ransac_n: Nombre de points minimal pour ajuster le modèle.
-        num_iterations: Nombre d'itérations RANSAC.
-        normal_tolerance_deg: Tolérance angulaire pour qualifier un plan
-            d'horizontal (degrés entre la normale et [0, 0, 1]).
+        points: Array (N, 3) float64.
+        floor_z: Altitude du sol detecte (metres).
+        min_height: Hauteur minimale du plafond au-dessus du sol (metres).
+        distance_threshold: Distance seuil RANSAC (metres).
+        ransac_n: Nombre de points minimal.
+        num_iterations: Nombre d'iterations RANSAC.
+        normal_tolerance_deg: Tolerance angulaire (degres).
 
     Returns:
-        Tuple (z_ceiling, inlier_mask) :
-
-        - ``z_ceiling`` : altitude Z moyenne du plafond en mètres.
-        - ``inlier_mask`` : masque booléen (N,) sur le nuage **original**.
+        ``(z_ceiling, inlier_mask)``
 
     Raises:
-        NoCeilingDetectedError: Si aucun plan horizontal n'est trouvé dans la
-            zone haute après ``_MAX_RANSAC_ATTEMPTS`` tentatives.
+        NoCeilingDetectedError: Si aucun plafond n'est trouve.
 
     Example:
         >>> z_ceil, mask = detect_ceiling(points, floor_z=0.05)
@@ -238,7 +490,7 @@ def detect_ceiling(
     if len(high_indices) < ransac_n:
         raise NoCeilingDetectedError(
             f"Pas assez de points au-dessus de {z_min_ceiling:.2f} m "
-            f"({len(high_indices)} points, minimum requis : {ransac_n})."
+            f"({len(high_indices)} points)."
         )
 
     high_points = points[high_indices]
@@ -260,7 +512,6 @@ def detect_ceiling(
         normal = np.array([a, b, c], dtype=np.float64)
         normal /= np.linalg.norm(normal)
         angle_deg = float(np.degrees(np.arccos(np.clip(abs(normal[2]), 0.0, 1.0))))
-
         local_global = remaining_indices[local_inliers]
         original_inliers = high_indices[local_global]
 
@@ -269,24 +520,76 @@ def detect_ceiling(
             inlier_mask = np.zeros(len(points), dtype=bool)
             inlier_mask[original_inliers] = True
             logger.info(
-                "Plafond détecté (tentative %d) : Z=%.3f m, angle=%.1f°, %d inliers.",
-                attempt + 1,
-                z_ceiling,
-                angle_deg,
-                len(original_inliers),
+                "Plafond detecte (tentative %d) : Z=%.3f m, angle=%.1f deg, %d inliers.",
+                attempt + 1, z_ceiling, angle_deg, len(original_inliers),
             )
             return z_ceiling, inlier_mask
 
         logger.debug(
-            "Tentative %d plafond : plan rejeté (angle=%.1f° > %.1f°).",
-            attempt + 1,
-            angle_deg,
-            normal_tolerance_deg,
+            "Tentative %d plafond : plan rejete (angle=%.1f deg > %.1f deg).",
+            attempt + 1, angle_deg, normal_tolerance_deg,
         )
         remaining_indices = np.setdiff1d(remaining_indices, local_global)
 
     raise NoCeilingDetectedError(
-        f"Aucun plan horizontal détecté comme plafond après {_MAX_RANSAC_ATTEMPTS} tentatives."
+        f"Aucun plafond detecte apres {_MAX_RANSAC_ATTEMPTS} tentatives."
+    )
+
+
+def detect_floor_rdc(
+    points: np.ndarray,
+    bin_size: float = 0.10,
+    min_floor_height_m: float = _MIN_CEILING_HEIGHT_M,
+    max_floor_height_m: float = _MAX_CEILING_HEIGHT_M,
+) -> tuple[float, float]:
+    """Detecte automatiquement le sol RDC et le plafond via histogramme Z.
+
+    Fallback simple : sol = premier pic, plafond = prochain pic dans
+    [min_height, max_height] au-dessus.
+
+    Args:
+        points: Array (N, 3) float64.
+        bin_size: Largeur de chaque tranche Z (metres).
+        min_floor_height_m: Hauteur minimale plausible sol/plafond (m).
+        max_floor_height_m: Hauteur maximale plausible sol/plafond (m).
+
+    Returns:
+        ``(z_floor, z_ceiling)``
+
+    Raises:
+        NoFloorDetectedError: Si aucun pic de sol ne peut etre identifie.
+        NoCeilingDetectedError: Si aucun plafond plausible n'est trouve.
+    """
+    z = points[:, 2].astype(np.float32)
+    z_min = float(np.floor(z.min() / bin_size) * bin_size)
+    z_max = float(np.ceil(z.max() / bin_size) * bin_size)
+    bins = np.arange(z_min, z_max + bin_size, bin_size)
+    counts, edges = np.histogram(z, bins=bins)
+    centers = (edges[:-1] + edges[1:]) / 2.0
+
+    if counts.max() == 0:
+        raise NoFloorDetectedError("Histogramme Z vide — nuage de points vide.")
+
+    peaks, _ = find_peaks(
+        counts,
+        prominence=counts.max() * 0.04,
+        distance=int(0.5 / bin_size),
+    )
+
+    if len(peaks) == 0:
+        raise NoFloorDetectedError("Aucun pic de densite Z detecte.")
+
+    z_floor = float(centers[peaks[0]])
+
+    for p in peaks[1:]:
+        z_candidate = float(centers[p])
+        delta = z_candidate - z_floor
+        if min_floor_height_m <= delta <= max_floor_height_m:
+            return z_floor, z_candidate
+
+    raise NoCeilingDetectedError(
+        f"Aucun plafond trouve entre {min_floor_height_m} m et {max_floor_height_m} m "
+        f"au-dessus du sol detecte a {z_floor:.3f} m."
     )
 
 
@@ -294,188 +597,52 @@ def detect_floor_ceiling_robust(
     points: np.ndarray,
     bin_size_z: float = 0.02,
     min_height: float = 2.20,
-    max_height: float = 4.00,
+    max_height: float = 3.80,
 ) -> tuple[float, float, dict]:
-    """Détecte le sol et le plafond de manière robuste pour un scan RTC360.
+    """Detecte le sol et le plafond de maniere robuste (API de compatibilite).
 
-    Le Z=0 du RTC360 est au centre du scanner (~1.55 m au-dessus du sol),
-    pas au sol. Le sol est donc à un Z négatif et le plafond à un Z positif.
-
-    L'algorithme sélectionne la paire (sol, plafond) dont l'empreinte
-    horizontale combinée est maximale — ce qui distingue le sol réel (toute la
-    surface de l'appartement) des faux-planchers comme les tables ou paliers
-    (empreinte réduite).
-
-    Algorithme :
-        1. Histogramme Z avec bins de ``bin_size_z`` mètres, lissé par un
-           filtre gaussien (σ=2 bins = 4 cm).
-        2. Détection de tous les pics significatifs (> 10 % du pic max,
-           distance minimale 20 cm entre deux pics).
-        3. Pour chaque pic, calcul de l'empreinte XY des points dans ±5 cm.
-        4. Sélection de la paire (z_sol, z_plafond) maximisant
-           ``empreinte_sol × empreinte_plafond`` sous contrainte de hauteur
-           dans [``min_height``, ``max_height``].
-        5. Fallback vers ``detect_floor_rdc`` si aucune paire valide n'est
-           trouvée.
+    Utilise detect_building_structure en interne et retourne le premier etage.
+    Preferer detect_building_structure pour les cas multi-etage.
 
     Args:
-        points: Array (N, 3) de coordonnées XYZ en mètres.
-        bin_size_z: Taille des bins de l'histogramme Z (mètres).
-        min_height: Hauteur sous plafond minimale plausible (mètres).
-        max_height: Hauteur sous plafond maximale plausible (mètres).
+        points: Array (N, 3) de coordonnees XYZ.
+        bin_size_z: Taille des bins de l'histogramme Z (metres).
+        min_height: Hauteur minimale plausible (metres).
+        max_height: Hauteur maximale plausible (metres).
 
     Returns:
-        ``(z_floor, z_ceiling, info)`` où ``info`` est un dict contenant :
+        ``(z_floor, z_ceiling, info)`` ou ``info`` contient :
 
-        - ``all_peaks`` : liste de ``(z, footprint_m2)`` pour chaque pic.
-        - ``floor_footprint`` : empreinte du sol retenu (m²).
-        - ``ceiling_footprint`` : empreinte du plafond retenu (m²).
+        - ``all_peaks`` : liste de ``(z, point_count)`` pour chaque niveau.
+        - ``floor_footprint`` : point_count du sol retenu.
+        - ``ceiling_footprint`` : point_count du plafond retenu.
         - ``height`` : hauteur sous plafond (m).
-        - ``scanner_height`` : hauteur estimée du scanner au-dessus du sol (m).
+        - ``scanner_height`` : abs(z_floor) comme approximation.
 
     Raises:
-        NoFloorDetectedError: Si l'histogramme ne contient aucun pic.
+        NoFloorDetectedError: Si aucun etage ne peut etre detecte.
     """
-    from scipy.ndimage import gaussian_filter1d
-    from scipy.signal import find_peaks
-
-    z_vals = points[:, 2].astype(np.float64)
-    z_min = float(np.floor(z_vals.min() / bin_size_z) * bin_size_z)
-    z_max = float(np.ceil(z_vals.max() / bin_size_z) * bin_size_z)
-    bins = np.arange(z_min, z_max + bin_size_z, bin_size_z)
-    hist, edges = np.histogram(z_vals, bins=bins)
-    centers = (edges[:-1] + edges[1:]) / 2.0
-
-    if hist.max() == 0:
-        raise NoFloorDetectedError("Histogramme Z vide — nuage de points vide.")
-
-    # sigma=2 bins = 4 cm : lissage léger pour relier les points proches
-    # sans écraser les pics fins (sols plats, plafonds)
-    hist_smooth = gaussian_filter1d(hist.astype(float), sigma=2)
-    min_dist_bins = max(1, int(0.20 / bin_size_z))
-    peaks, _ = find_peaks(
-        hist_smooth,
-        height=hist_smooth.max() * 0.10,
-        distance=min_dist_bins,
+    structure = detect_building_structure(
+        points, min_height=min_height, max_height=max_height
     )
 
-    if len(peaks) == 0:
+    if structure.num_floors == 0:
         raise NoFloorDetectedError(
-            "Aucun pic de densité Z détecté. Le nuage est peut-être trop bruité."
+            "Aucun etage detecte. Verifiez la qualite du nuage ou specifiez "
+            "--floor-z et --ceiling-z manuellement."
         )
 
-    peak_zs = centers[peaks]
-    footprints = _compute_footprints(points, peak_zs, half_band=0.05)
+    selected = structure.select(0)
+    all_peaks = [(lv.z, lv.point_count) for lv in structure.levels]
 
-    all_peaks = list(zip(peak_zs.tolist(), footprints))
-    logger.debug("Pics Z détectés : %s", [(f"{z:.3f}m", f"{fp:.1f}m²") for z, fp in all_peaks])
-
-    best_pair = _best_floor_ceiling_pair(peak_zs, footprints, min_height, max_height)
-
-    if best_pair is None:
-        logger.warning(
-            "Aucune paire sol/plafond valide trouvée avec l'algorithme empreinte. "
-            "Fallback vers detect_floor_rdc."
-        )
-        z_floor, z_ceiling = detect_floor_rdc(points, bin_size=bin_size_z)
-        info: dict = {
-            "all_peaks": all_peaks,
-            "floor_footprint": 0.0,
-            "ceiling_footprint": 0.0,
-            "height": z_ceiling - z_floor,
-            "scanner_height": abs(0.0 - z_floor),
-        }
-        return z_floor, z_ceiling, info
-
-    i_floor, i_ceil = best_pair
-    z_floor = float(peak_zs[i_floor])
-    z_ceiling = float(peak_zs[i_ceil])
-    scanner_height = abs(0.0 - z_floor)
-
-    if not (1.0 <= scanner_height <= 2.0):
-        logger.warning(
-            "Hauteur scanner inhabituelle : %.2f m (attendu 1.0-2.0 m). "
-            "Vérifier la détection sol/plafond.",
-            scanner_height,
-        )
-
-    info = {
+    info: dict = {
         "all_peaks": all_peaks,
-        "floor_footprint": footprints[i_floor],
-        "ceiling_footprint": footprints[i_ceil],
-        "height": z_ceiling - z_floor,
-        "scanner_height": scanner_height,
+        "floor_footprint": float(selected.floor_level.point_count),
+        "ceiling_footprint": float(selected.ceiling_level.point_count),
+        "height": selected.height,
+        "scanner_height": abs(selected.floor_z),
     }
-    logger.info(
-        "Sol Z=%.3f m (empreinte %.1f m²), Plafond Z=%.3f m (empreinte %.1f m²), "
-        "H=%.2f m, scanner à %.2f m au-dessus du sol.",
-        z_floor, info["floor_footprint"],
-        z_ceiling, info["ceiling_footprint"],
-        info["height"], scanner_height,
-    )
-    return z_floor, z_ceiling, info
-
-
-def _compute_footprints(
-    points: np.ndarray,
-    peak_zs: np.ndarray,
-    half_band: float = 0.05,
-) -> list[float]:
-    """Calcule l'empreinte XY (dx × dy) des points autour de chaque pic Z.
-
-    Args:
-        points: Array (N, 3).
-        peak_zs: Altitudes Z des pics à évaluer.
-        half_band: Demi-largeur de la bande Z à considérer (mètres).
-
-    Returns:
-        Liste de surfaces d'empreinte en m² (0.0 si < 100 points).
-    """
-    z_vals = points[:, 2]
-    footprints = []
-    for z_peak in peak_zs:
-        mask = np.abs(z_vals - z_peak) < half_band
-        if mask.sum() < 100:
-            footprints.append(0.0)
-            continue
-        pts_xy = points[mask, :2]
-        dx = float(pts_xy[:, 0].max() - pts_xy[:, 0].min())
-        dy = float(pts_xy[:, 1].max() - pts_xy[:, 1].min())
-        footprints.append(dx * dy)
-    return footprints
-
-
-def _best_floor_ceiling_pair(
-    peak_zs: np.ndarray,
-    footprints: list[float],
-    min_height: float,
-    max_height: float,
-) -> tuple[int, int] | None:
-    """Trouve la paire (i_sol, i_plafond) maximisant empreinte_sol × empreinte_plafond.
-
-    Args:
-        peak_zs: Altitudes Z triées des pics.
-        footprints: Empreintes correspondantes (m²).
-        min_height: Hauteur minimale valide (m).
-        max_height: Hauteur maximale valide (m).
-
-    Returns:
-        Indices ``(i_floor, i_ceiling)`` dans ``peak_zs``, ou ``None`` si aucune
-        paire valide n'existe.
-    """
-    best: tuple[int, int] | None = None
-    best_score = 0.0
-    n = len(peak_zs)
-    for i in range(n):
-        for j in range(i + 1, n):
-            height = float(peak_zs[j] - peak_zs[i])
-            if height < min_height or height > max_height:
-                continue
-            score = footprints[i] * footprints[j]
-            if score > best_score:
-                best_score = score
-                best = (i, j)
-    return best
+    return selected.floor_z, selected.ceiling_z, info
 
 
 def filter_vertical_range(
@@ -484,31 +651,24 @@ def filter_vertical_range(
     z_max: float,
     margin: float = 0.05,
 ) -> np.ndarray:
-    """Conserve uniquement les points dans la tranche verticale [z_min - margin, z_max + margin].
+    """Conserve uniquement les points dans [z_min - margin, z_max + margin].
 
     Args:
         points: Array (N, 3) float64.
-        z_min: Borne basse (altitude du sol, mètres).
-        z_max: Borne haute (altitude du plafond, mètres).
-        margin: Marge ajoutée de chaque côté pour ne pas tronquer les plans
-            sol/plafond eux-mêmes (mètres). Défaut : 0.05 m.
+        z_min: Borne basse (altitude du sol, metres).
+        z_max: Borne haute (altitude du plafond, metres).
+        margin: Marge ajoutee de chaque cote (metres).
 
     Returns:
-        Array (M, 3) float64 — points dans la tranche.
+        Array (M, 3) float64.
 
     Example:
         >>> filtered = filter_vertical_range(points, z_min=0.0, z_max=2.5)
     """
-    z_low = z_min - margin
-    z_high = z_max + margin
-    mask = (points[:, 2] >= z_low) & (points[:, 2] <= z_high)
+    mask = (points[:, 2] >= z_min - margin) & (points[:, 2] <= z_max + margin)
     filtered = points[mask]
     logger.info(
-        "Filtrage vertical [%.3f m, %.3f m] (marge=±%.3f m) : %d → %d points.",
-        z_min,
-        z_max,
-        margin,
-        len(points),
-        len(filtered),
+        "Filtrage vertical [%.3f m, %.3f m] (marge=+/-%.3f m) : %d -> %d points.",
+        z_min, z_max, margin, len(points), len(filtered),
     )
     return filtered

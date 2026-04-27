@@ -64,12 +64,19 @@ from scan2plan.io.dxf_face_export import export_dxf_faces
 from scan2plan.io.readers import read_point_cloud
 from scan2plan.preprocessing.downsampling import voxel_downsample
 from scan2plan.preprocessing.floor_ceiling import (
-    detect_floor_ceiling_robust,
+    BuildingStructure,
+    FloorCeiling,
+    HorizontalLevel,
+    compute_slice_heights,
+    detect_building_structure,
+    filter_points_by_floor,
     filter_vertical_range,
 )
 from scan2plan.preprocessing.outlier_removal import remove_statistical_outliers
 from scan2plan.slicing.density_map import DensityMapResult, create_density_map
-from scan2plan.slicing.slicer import extract_multi_slices
+from scan2plan.slicing.slicer import (
+    extract_multi_slices_absolute,
+)
 from scan2plan.utils.coordinate import metric_to_pixel
 from scan2plan.vectorization.angular_regularization import (
     detect_dominant_orientations,
@@ -410,13 +417,24 @@ def step0_preprocessing(
     input_path: Path,
     cfg: ScanConfig,
     output_dir: Path,
-) -> tuple[np.ndarray, float, float]:
-    """Lit, downsample, SOR, détecte sol/plafond (robuste RTC360), filtre.
+    floor_index: int = 0,
+    floor_z_override: float | None = None,
+    ceiling_z_override: float | None = None,
+) -> tuple[np.ndarray, FloorCeiling, BuildingStructure]:
+    """Lit, downsample, SOR, detecte la structure du batiment, filtre l'etage.
+
+    Args:
+        input_path: Fichier nuage de points.
+        cfg: Configuration du pipeline.
+        output_dir: Repertoire de sortie PNG.
+        floor_index: Etage a traiter (0=RDC, 1=R+1, -1=dernier).
+        floor_z_override: Si fourni, Z du sol en override manuel.
+        ceiling_z_override: Si fourni, Z du plafond en override manuel.
 
     Returns:
-        ``(points_filtered, z_floor, z_ceiling)``
+        ``(points_etage, selected_floor, structure)``
     """
-    print("\n[Étape 0] Chargement et prétraitement...")
+    print("\n[Etape 0] Chargement et pretraitement...")
     t0 = time.monotonic()
 
     # Lecture
@@ -426,102 +444,127 @@ def step0_preprocessing(
     # Downsampling
     cfg_pre = cfg.preprocessing
     points = voxel_downsample(points_raw, cfg_pre.voxel_size)
-    print(f"  Après downsampling    : {len(points):>12,}  (voxel={cfg_pre.voxel_size*100:.0f}mm)")
+    print(f"  Apres downsampling    : {len(points):>12,}  (voxel={cfg_pre.voxel_size*100:.0f}mm)")
 
     # SOR
     points = remove_statistical_outliers(points, cfg_pre.sor_k_neighbors, cfg_pre.sor_std_ratio)
-    print(f"  Après SOR             : {len(points):>12,}")
+    print(f"  Apres SOR             : {len(points):>12,}")
 
-    # Sol / plafond — algorithme robuste basé sur l'empreinte XY
-    cfg_fc = cfg.floor_ceiling
-    z_floor, z_ceiling, info = detect_floor_ceiling_robust(
-        points,
-        min_height=2.20,
-        max_height=4.00,
-    )
+    # --- Detection structure batiment ---
+    structure = detect_building_structure(points, min_height=2.20, max_height=3.80)
 
-    print(f"  Altitude sol          :  {z_floor:+.3f} m")
-    print(f"  Altitude plafond      :  {z_ceiling:+.3f} m")
-    print(f"  Hauteur sous plafond  :  {info['height']:.2f} m")
-    print(f"  Hauteur du scanner    :  {info['scanner_height']:.2f} m au-dessus du sol")
-    peaks_str = ", ".join(
-        f"{z:+.2f}m ({fp:.0f}m²)" for z, fp in info["all_peaks"]
-    )
-    print(f"  Pics Z détectés       :  {peaks_str}")
+    # --- Override manuel ou selection automatique ---
+    if floor_z_override is not None and ceiling_z_override is not None:
+        h = ceiling_z_override - floor_z_override
+        selected = FloorCeiling(
+            floor_z=floor_z_override,
+            ceiling_z=ceiling_z_override,
+            height=h,
+            floor_level=HorizontalLevel(z=floor_z_override, point_count=0, histogram_height=0),
+            ceiling_level=HorizontalLevel(z=ceiling_z_override, point_count=0, histogram_height=0),
+        )
+        print(f"\n  Override manuel : sol={floor_z_override:+.3f}m  plafond={ceiling_z_override:+.3f}m")
+    else:
+        selected = structure.select(floor_index)
 
-    # Filtrage vertical
-    points = filter_vertical_range(points, z_floor, z_ceiling)
-    print(f"  Après filtrage vert.  : {len(points):>12,}")
+    z_floor = selected.floor_z
+    z_ceiling = selected.ceiling_z
 
-    # Image histogramme Z avec tous les pics annotés
-    _plot_z_histogram(points_raw, z_floor, z_ceiling, info, output_dir / "00_nuage_stats.png")
+    # --- Affichage structure ---
+    print(f"\n  Structure du batiment ({structure.num_floors} etage(s)) :")
+    n_total = len(points)
+    for lv in structure.levels:
+        marker = {"floor": "v SOL ", "ceiling": "^ PLAF", "intermediate": "--    "}.get(lv.role, "?     ")
+        pct = 100.0 * lv.point_count / max(1, n_total)
+        sel = " <--" if (abs(lv.z - z_floor) < 0.05 or abs(lv.z - z_ceiling) < 0.05) else ""
+        print(f"    [{marker}]  Z={lv.z:+.3f}m  {lv.point_count:>12,} pts ({pct:.1f}%){sel}")
+
+    for i, fl in enumerate(structure.floors):
+        tag = " <-- SELECTIONNE" if fl is selected else ""
+        print(f"    Etage {i}: Z={fl.floor_z:+.2f} -> {fl.ceiling_z:+.2f}  h={fl.height:.2f}m  ({fl.score:,} pts){tag}")
+
+    print(f"\n  Etage selectionne #{floor_index} :")
+    print(f"    Sol     : Z={z_floor:+.3f} m")
+    print(f"    Plafond : Z={z_ceiling:+.3f} m")
+    print(f"    Hauteur : {selected.height:.2f} m")
+
+    # --- Filtrage par etage ---
+    points_floor = filter_points_by_floor(points, z_floor, z_ceiling)
+    print(f"    Points  : {len(points_floor):,} / {len(points):,}")
+
+    # --- Hauteurs de slice ---
+    slice_heights = compute_slice_heights(selected)
+    print(f"    Slices :")
+    for name, z_abs in slice_heights.items():
+        z_rel = z_abs - z_floor
+        print(f"      {name}: Z={z_abs:+.2f}m  ({z_rel:.2f}m au-dessus du sol)")
+
+    # Image histogramme Z
+    _plot_z_histogram_structure(points_raw, structure, selected, output_dir / "00_nuage_stats.png")
     print(f"  Temps : {time.monotonic()-t0:.1f} s")
-    return points, z_floor, z_ceiling
+    return points_floor, selected, structure
 
 
-def _plot_z_histogram(
+def _plot_z_histogram_structure(
     points: np.ndarray,
-    z_floor: float,
-    z_ceiling: float,
-    info: dict,
+    structure: BuildingStructure,
+    selected: FloorCeiling,
     output_path: Path,
 ) -> None:
-    """Histogramme Z avec annotations de tous les pics détectés.
+    """Histogramme Z annote avec la structure du batiment detectee.
 
     Args:
         points: Nuage brut (avant downsampling).
-        z_floor: Altitude sol retenue.
-        z_ceiling: Altitude plafond retenue.
-        info: Dict retourné par detect_floor_ceiling_robust.
-        output_path: Chemin de sortie du PNG.
+        structure: Structure detectee (niveaux + etages).
+        selected: Etage selectionne pour le traitement.
+        output_path: Chemin de sortie PNG.
     """
-    fig, ax = plt.subplots(figsize=(12, 5), facecolor=_FACECOLOR)
+    fig, ax = plt.subplots(figsize=(14, 6), facecolor=_FACECOLOR)
     ax.set_facecolor(_FACECOLOR)
     z = points[:, 2]
-    ax.hist(z, bins=300, color="#4488FF", alpha=0.7)
 
-    # Marquer tous les pics en gris
-    for z_peak, fp in info.get("all_peaks", []):
-        is_floor = abs(z_peak - z_floor) < 0.05
-        is_ceil = abs(z_peak - z_ceiling) < 0.05
-        if is_floor or is_ceil:
-            continue  # traités après
-        ax.axvline(z_peak, color="#888888", linewidth=1, linestyle="--")
-        ax.text(
-            z_peak, ax.get_ylim()[1] * 0.5,
-            f"{fp:.0f}m²", color="#AAAAAA", fontsize=7,
-            ha="center", va="bottom", rotation=90,
-        )
+    # Zoom sur 99% des points pour ignorer les outliers lointains
+    z_p05, z_p995 = float(np.percentile(z, 0.5)), float(np.percentile(z, 99.5))
+    mask_zoom = (z >= z_p05) & (z <= z_p995)
+    ax.hist(z[mask_zoom], bins=400, color="#4488FF", alpha=0.7)
 
-    # Sol en rouge
-    fp_floor = info.get("floor_footprint", 0.0)
-    ax.axvline(z_floor, color="#FF4444", linewidth=2,
-               label=f"Sol : {z_floor:+.3f} m  ({fp_floor:.0f} m²)")
+    # Tous les niveaux
+    for lv in structure.levels:
+        if lv.role == "floor" and abs(lv.z - selected.floor_z) < 0.05:
+            color, lw, label = "#FF4444", 2, f"Sol  Z={lv.z:+.3f}m  {lv.point_count:,} pts"
+        elif lv.role == "ceiling" and abs(lv.z - selected.ceiling_z) < 0.05:
+            color, lw, label = "#44FF44", 2, f"Plafond  Z={lv.z:+.3f}m  {lv.point_count:,} pts"
+        elif lv.role == "floor":
+            color, lw, label = "#FF8888", 1, f"Sol autre  Z={lv.z:+.3f}m"
+        elif lv.role == "ceiling":
+            color, lw, label = "#88FF88", 1, f"Plafond autre  Z={lv.z:+.3f}m"
+        else:
+            color, lw, label = "#888888", 1, None
 
-    # Plafond en vert
-    fp_ceil = info.get("ceiling_footprint", 0.0)
-    ax.axvline(z_ceiling, color="#44FF44", linewidth=2,
-               label=f"Plafond : {z_ceiling:+.3f} m  ({fp_ceil:.0f} m²)")
+        if z_p05 <= lv.z <= z_p995:
+            ax.axvline(lv.z, color=color, linewidth=lw,
+                       linestyle="-" if lw == 2 else "--",
+                       label=label if label else "_")
+            y_max = ax.get_ylim()[1]
+            ax.text(
+                lv.z, y_max * 0.85 if lw == 2 else y_max * 0.60,
+                f"{lv.point_count/1e6:.1f}M",
+                color=color, fontsize=8, ha="center", va="top",
+            )
 
-    # Annotations empreinte sol/plafond
-    y_max = ax.get_ylim()[1]
-    ax.text(z_floor, y_max * 0.92, f"{fp_floor:.0f} m²",
-            color="#FF4444", fontsize=8, ha="center", va="top")
-    ax.text(z_ceiling, y_max * 0.92, f"{fp_ceil:.0f} m²",
-            color="#44FF44", fontsize=8, ha="center", va="top")
-
-    h = info.get("height", z_ceiling - z_floor)
-    sc = info.get("scanner_height", abs(z_floor))
     ax.set_xlabel("Z (m)", color="white")
     ax.set_ylabel("Nb points", color="white")
     ax.set_title(
-        f"Distribution Z  ({len(points):,} pts)  |  "
-        f"H={h:.2f} m  |  Scanner à {sc:.2f} m du sol",
+        f"Distribution Z  ({len(points):,} pts bruts)  |  "
+        f"{structure.num_floors} etage(s)  |  "
+        f"Selectionne : h={selected.height:.2f}m",
         color="white", fontsize=12,
     )
     ax.tick_params(colors="white")
-    ax.legend(facecolor="#222222", labelcolor="white", fontsize=10)
+    ax.legend(facecolor="#222222", labelcolor="white", fontsize=9,
+              loc="upper right", ncol=2)
     ax.spines[:].set_color("#555555")
+    ax.set_xlim(z_p05, z_p995)
     _save_fig(fig, output_path)
 
 
@@ -531,27 +574,36 @@ def _plot_z_histogram(
 
 def step1_slicing(
     points: np.ndarray,
-    z_floor: float,
+    selected_floor: FloorCeiling,
     cfg: ScanConfig,
     output_dir: Path,
 ) -> tuple[dict[str, np.ndarray], dict[str, DensityMapResult], dict[str, np.ndarray]]:
     """Extrait slices, density maps et images binaires.
 
+    Args:
+        points: Points de l'etage filtre.
+        selected_floor: Etage selectionne (contient sol et hauteur).
+        cfg: Configuration du pipeline.
+        output_dir: Repertoire de sortie.
+
     Returns:
         ``(slices_xy, density_maps, binary_maps)``
     """
-    print("\n[Étape 1] Slices et density maps...")
+    print("\n[Etape 1] Slices et density maps...")
     t0 = time.monotonic()
 
-    cfg_sl = cfg.slicing
-    slices_xy = extract_multi_slices(points, heights=cfg_sl.heights,
-                                     thickness=cfg_sl.thickness, floor_z=z_floor)
+    slice_heights = compute_slice_heights(selected_floor)
+    slices_xy = extract_multi_slices_absolute(
+        points, slice_heights, thickness=cfg.slicing.thickness
+    )
     density_maps: dict[str, DensityMapResult] = {}
     binary_maps: dict[str, np.ndarray] = {}
     cfg_morph = cfg.morphology
 
     for label, pts in slices_xy.items():
-        print(f"  Slice {label:4s} : {len(pts):>8,} points")
+        z_abs = slice_heights[label]
+        z_rel = z_abs - selected_floor.floor_z
+        print(f"  Slice {label:4s} (Z={z_abs:+.2f}m, {z_rel:.2f}m/sol) : {len(pts):>8,} pts")
         if len(pts) == 0:
             continue
         dmap = create_density_map(pts, cfg.density_map.resolution)
@@ -1247,12 +1299,21 @@ def _write_recap_txt(output_path: Path, stats: dict) -> None:
 # Orchestrateur principal
 # ---------------------------------------------------------------------------
 
-def run_debug_pipeline(input_path: Path, output_dir: Path) -> None:
-    """Exécute le pipeline complet avec visualisation de chaque étape.
+def run_debug_pipeline(
+    input_path: Path,
+    output_dir: Path,
+    floor_index: int = 0,
+    floor_z_override: float | None = None,
+    ceiling_z_override: float | None = None,
+) -> None:
+    """Execute le pipeline complet avec visualisation de chaque etape.
 
     Args:
         input_path: Chemin du fichier nuage de points (E57, LAS, LAZ, NPY).
-        output_dir: Répertoire de sortie pour les PNG, le DXF et le recap.
+        output_dir: Repertoire de sortie pour les PNG, le DXF et le recap.
+        floor_index: Etage a traiter (0=RDC, 1=R+1, -1=dernier).
+        floor_z_override: Override manuel du Z sol.
+        ceiling_z_override: Override manuel du Z plafond.
     """
     t_total = time.monotonic()
     print("=" * 62)
@@ -1272,27 +1333,35 @@ def run_debug_pipeline(input_path: Path, output_dir: Path) -> None:
     }
 
     # ------------------------------------------------------------------
-    # Étape 0 — Prétraitement
+    # Etape 0 — Pretraitement
     # ------------------------------------------------------------------
     try:
-        points, z_floor, z_ceiling = step0_preprocessing(input_path, cfg, output_dir)
+        points, selected_floor, structure = step0_preprocessing(
+            input_path, cfg, output_dir,
+            floor_index=floor_index,
+            floor_z_override=floor_z_override,
+            ceiling_z_override=ceiling_z_override,
+        )
+        z_floor = selected_floor.floor_z
+        z_ceiling = selected_floor.ceiling_z
         stats.update({
             "z_floor": z_floor,
             "z_ceiling": z_ceiling,
             "n_sor": len(points),
         })
-        for label, h in zip(("high", "mid", "low"), cfg.slicing.heights):
-            stats["slice_heights"][label] = float(z_floor + h)
+        slice_heights = compute_slice_heights(selected_floor)
+        for label, z_abs in slice_heights.items():
+            stats["slice_heights"][label] = z_abs
     except Exception as exc:
-        print(f"  [ERREUR étape 0] {exc}")
+        print(f"  [ERREUR etape 0] {exc}")
         return
 
     # ------------------------------------------------------------------
-    # Étape 1 — Slicing
+    # Etape 1 — Slicing
     # ------------------------------------------------------------------
     try:
         slices_xy, density_maps, binary_maps = step1_slicing(
-            points, z_floor, cfg, output_dir
+            points, selected_floor, cfg, output_dir
         )
         for label, pts in slices_xy.items():
             stats["slice_counts"][label] = len(pts)
@@ -1469,17 +1538,31 @@ def run_debug_pipeline(input_path: Path, output_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python scripts/debug_pipeline.py <fichier.e57|.las|.npy> [output_dir]")
-        sys.exit(1)
+    import argparse
 
-    input_file = Path(sys.argv[1])
+    parser = argparse.ArgumentParser(
+        description="SCAN2PLAN — Pipeline de debug visuel etape par etape."
+    )
+    parser.add_argument("input", type=Path, help="Fichier nuage de points (E57, LAS, LAZ, NPY)")
+    parser.add_argument("output_dir", nargs="?", type=Path, default=None,
+                        help="Repertoire de sortie (defaut : <input_dir>/debug_<stem>)")
+    parser.add_argument("--floor", type=int, default=0,
+                        help="Etage a traiter (0=RDC, 1=R+1, -1=dernier). Defaut: 0")
+    parser.add_argument("--floor-z", type=float, default=None,
+                        help="Override Z du sol (metres)")
+    parser.add_argument("--ceiling-z", type=float, default=None,
+                        help="Override Z du plafond (metres)")
+    args = parser.parse_args()
+
+    input_file = args.input
     if not input_file.exists():
         print(f"Erreur : fichier introuvable : {input_file}")
         sys.exit(1)
 
-    output_dir = (
-        Path(sys.argv[2]) if len(sys.argv) > 2
-        else input_file.parent / f"debug_{input_file.stem}"
+    out_dir = args.output_dir or (input_file.parent / f"debug_{input_file.stem}")
+    run_debug_pipeline(
+        input_file, out_dir,
+        floor_index=args.floor,
+        floor_z_override=args.floor_z,
+        ceiling_z_override=args.ceiling_z,
     )
-    run_debug_pipeline(input_file, output_dir)

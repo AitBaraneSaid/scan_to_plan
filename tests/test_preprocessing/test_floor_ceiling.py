@@ -11,6 +11,12 @@ from scan2plan.preprocessing.floor_ceiling import (
     detect_floor,
     detect_ceiling,
     detect_floor_ceiling_robust,
+    detect_all_levels,
+    identify_floors,
+    detect_building_structure,
+    compute_slice_heights,
+    FloorCeiling,
+    HorizontalLevel,
     filter_vertical_range,
 )
 
@@ -232,3 +238,154 @@ class TestFilterVerticalRange:
         result = filter_vertical_range(simple_room_points, z_min=0.0, z_max=2.5)
         assert result.ndim == 2
         assert result.shape[1] == 3
+
+
+class TestBuildingStructureT92123:
+    """Tests calques sur les donnees reelles de T92123_31.e57.
+
+    On simule les 7 pics observes avec leurs point_counts reels.
+    Les positions Z et les nombres de points sont ceux du scan reel.
+    """
+
+    @staticmethod
+    def _make_t92123_points(rng: np.random.Generator | None = None) -> np.ndarray:
+        """Simule le nuage T92123 avec les 7 pics observes.
+
+        Pics reel (diagnostic) :
+          Z=-1.158  3.5M pts   (sous-sol / marche basse)
+          Z=-0.738 13.0M pts   SOL RDC (pic le plus dense en Z negatif)
+          Z=+0.762  2.8M pts   dalle intermediaire
+          Z=+1.522  3.0M pts   dalle intermediaire
+          Z=+2.362 17.2M pts   PLAFOND RDC (pic le plus dense)
+          Z=+3.642  3.3M pts   dalle superieure
+          Z=+5.682 19.2M pts   plafond R+1
+        """
+        if rng is None:
+            rng = np.random.default_rng(42)
+
+        # Ratios reduits pour les tests (x1000 pts par 1M)
+        peaks = [
+            (-1.158, 3500),
+            (-0.738, 13000),
+            (+0.762, 2800),
+            (+1.522, 3000),
+            (+2.362, 17200),
+            (+3.642, 3300),
+            (+5.682, 19200),
+        ]
+        # Murs entre les niveaux (bruit de fond)
+        wall_pts = rng.uniform(-2.0, 6.5, (5000, 3))
+        wall_pts[:, 0] = rng.uniform(-20, 20, 5000)
+        wall_pts[:, 1] = rng.uniform(-20, 20, 5000)
+
+        clouds = [wall_pts]
+        for z_center, n_pts in peaks:
+            xy = rng.uniform(-15, 15, (n_pts, 2))
+            z = rng.normal(z_center, 0.01, (n_pts, 1))
+            clouds.append(np.hstack([xy, z]))
+
+        return np.vstack(clouds).astype(np.float64)
+
+    def test_t92123_sol_rdc_detecte(self) -> None:
+        """Avec les pics du scan T92123, le sol RDC = Z~-0.738m (13M pts)."""
+        pts = self._make_t92123_points()
+        structure = detect_building_structure(pts, min_height=2.20, max_height=3.80)
+
+        assert structure.num_floors >= 1
+        rdc = structure.select(0)
+        assert abs(rdc.floor_z - (-0.738)) < 0.15, (
+            f"Sol RDC attendu ~-0.738m, obtenu {rdc.floor_z:.3f}m"
+        )
+
+    def test_t92123_plafond_rdc_detecte(self) -> None:
+        """Plafond RDC = Z~+2.362m (17.2M pts — pic le plus dense)."""
+        pts = self._make_t92123_points()
+        structure = detect_building_structure(pts, min_height=2.20, max_height=3.80)
+
+        rdc = structure.select(0)
+        assert abs(rdc.ceiling_z - (+2.362)) < 0.20, (
+            f"Plafond RDC attendu ~+2.362m, obtenu {rdc.ceiling_z:.3f}m"
+        )
+
+    def test_t92123_hauteur_rdc_correcte(self) -> None:
+        """Hauteur RDC = +2.362 - (-0.738) = 3.10m — batiment ancien normal."""
+        pts = self._make_t92123_points()
+        structure = detect_building_structure(pts, min_height=2.20, max_height=3.80)
+
+        rdc = structure.select(0)
+        assert abs(rdc.height - 3.10) < 0.30, (
+            f"Hauteur RDC attendue ~3.10m, obtenu {rdc.height:.2f}m"
+        )
+
+    def test_point_count_bat_hull_area(self) -> None:
+        """Le score point_count selectionne le vrai plafond (17.2M pts)
+        et non la dalle intermediaire (3.0M pts avec grand hull)."""
+        rng = np.random.default_rng(7)
+        # Plafond RDC : 17200 pts concentres (petit hull en pratique)
+        ceil_rdc = np.hstack([
+            rng.uniform(-5, 5, (17200, 2)),
+            rng.normal(2.362, 0.01, (17200, 1)),
+        ])
+        # Dalle intermediaire : 3000 pts mais large repartition XY
+        ceil_inter = np.hstack([
+            rng.uniform(-20, 20, (3000, 2)),
+            rng.normal(1.522, 0.01, (3000, 1)),
+        ])
+        # Sol RDC : 13000 pts
+        floor_rdc = np.hstack([
+            rng.uniform(-10, 10, (13000, 2)),
+            rng.normal(-0.738, 0.01, (13000, 1)),
+        ])
+        # Murs
+        walls = rng.uniform(-20, 20, (2000, 3))
+        walls[:, 2] = rng.uniform(-1.5, 3.0, 2000)
+
+        pts = np.vstack([ceil_rdc, ceil_inter, floor_rdc, walls]).astype(np.float64)
+        structure = detect_building_structure(pts, min_height=2.20, max_height=3.80)
+
+        assert structure.num_floors >= 1
+        rdc = structure.select(0)
+        # Le plafond selectionne doit etre Z~2.362, pas Z~1.522
+        assert rdc.ceiling_z > 2.0, (
+            f"Plafond attendu > 2.0m, obtenu {rdc.ceiling_z:.3f}m — "
+            f"l'algorithme a choisi la dalle intermediaire au lieu du vrai plafond"
+        )
+
+    def test_max_height_3_80_accepte(self) -> None:
+        """Une paire avec h=3.10m est valide (dans [2.20, 3.80])."""
+        rng = np.random.default_rng(9)
+        floor_pts = np.hstack([
+            rng.uniform(-10, 10, (5000, 2)),
+            rng.normal(-0.738, 0.01, (5000, 1)),
+        ])
+        ceil_pts = np.hstack([
+            rng.uniform(-10, 10, (6000, 2)),
+            rng.normal(2.362, 0.01, (6000, 1)),
+        ])
+        walls = rng.uniform(-15, 15, (3000, 3))
+        walls[:, 2] = rng.uniform(-1.5, 3.0, 3000)
+        pts = np.vstack([floor_pts, ceil_pts, walls]).astype(np.float64)
+
+        structure = detect_building_structure(pts, min_height=2.20, max_height=3.80)
+        assert structure.num_floors >= 1
+        assert structure.select(0).height <= 3.80
+
+    def test_slice_heights_au_dessus_portes(self) -> None:
+        """La slice high doit etre a 80% de h = 2.48m pour h=3.10m."""
+        fl = FloorCeiling(
+            floor_z=-0.738,
+            ceiling_z=2.362,
+            height=3.10,
+            floor_level=HorizontalLevel(z=-0.738, point_count=13000, histogram_height=100),
+            ceiling_level=HorizontalLevel(z=2.362, point_count=17200, histogram_height=150),
+        )
+        slices = compute_slice_heights(fl)
+        # high = -0.738 + 3.10 * 0.80 = -0.738 + 2.48 = 1.742
+        assert abs(slices["high"] - (-0.738 + 3.10 * 0.80)) < 0.01
+        # mid = -0.738 + 3.10 * 0.40 = -0.738 + 1.24 = 0.502
+        assert abs(slices["mid"] - (-0.738 + 3.10 * 0.40)) < 0.01
+        # low = -0.738 + 0.20 = -0.538
+        assert abs(slices["low"] - (-0.738 + 0.20)) < 0.01
+        # high est au-dessus de 2.10m relatif au sol
+        z_rel_high = slices["high"] - fl.floor_z
+        assert z_rel_high > 2.10, f"Slice high ({z_rel_high:.2f}m) doit etre > 2.10m"

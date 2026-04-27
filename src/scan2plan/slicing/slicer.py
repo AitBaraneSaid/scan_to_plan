@@ -106,6 +106,75 @@ def extract_multi_slices(
     return result
 
 
+def extract_slice_absolute(
+    points: np.ndarray,
+    z_center: float,
+    thickness: float = 0.10,
+) -> np.ndarray:
+    """Extrait une tranche horizontale en coordonnees Z absolues.
+
+    Contrairement a ``extract_slice``, cette fonction prend un Z absolu
+    (pas relatif au sol), ce qui est necessaire quand les hauteurs de slice
+    sont calculees par ``compute_slice_heights``.
+
+    Args:
+        points: Array (N, 3) float64 — nuage complet.
+        z_center: Altitude Z absolue du centre de la tranche (metres).
+        thickness: Epaisseur de la tranche (metres). Defaut : 0.10 m.
+
+    Returns:
+        Array (M, 2) float64 — coordonnees XY des points dans la tranche.
+
+    Example:
+        >>> pts_2d = extract_slice_absolute(points, z_center=1.74, thickness=0.10)
+        >>> pts_2d.shape[1] == 2
+        True
+    """
+    half = thickness / 2.0
+    z_low = z_center - half
+    z_high = z_center + half
+    mask = (points[:, 2] >= z_low) & (points[:, 2] <= z_high)
+    result_xy = points[mask, :2]
+
+    logger.debug(
+        "Slice absolue Z=%.3f m +/-%.2f m : %d points.",
+        z_center, half, len(result_xy),
+    )
+
+    if len(result_xy) < _MIN_POINTS_PER_SLICE:
+        logger.warning(
+            "Slice absolue Z=%.3f m : seulement %d points (minimum : %d).",
+            z_center, len(result_xy), _MIN_POINTS_PER_SLICE,
+        )
+    return result_xy
+
+
+def extract_multi_slices_absolute(
+    points: np.ndarray,
+    slice_heights: dict[str, float],
+    thickness: float = 0.10,
+) -> dict[str, np.ndarray]:
+    """Extrait plusieurs tranches a partir d'un dict de Z absolus.
+
+    Args:
+        points: Array (N, 3) float64 — nuage complet.
+        slice_heights: Dict ``{"high": z_abs, "mid": z_abs, "low": z_abs}``
+            retourne par ``compute_slice_heights``.
+        thickness: Epaisseur commune des tranches (metres).
+
+    Returns:
+        Dict ``{"high": array_2d, "mid": array_2d, "low": array_2d}``.
+    """
+    result: dict[str, np.ndarray] = {}
+    for label, z_center in slice_heights.items():
+        result[label] = extract_slice_absolute(points, z_center, thickness)
+    logger.info(
+        "Multi-slice absolues extraites : %s",
+        {lbl: f"Z={z:.2f}m n={len(result[lbl])}" for lbl, z in slice_heights.items()},
+    )
+    return result
+
+
 def extract_all_slices(
     points: np.ndarray,
     heights: list[float],
