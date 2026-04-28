@@ -507,6 +507,7 @@ def export_dxf_faces(
     face_pairs: list[object],
     output_path: Path,
     config: dict | None = None,
+    openings: list[object] | None = None,
 ) -> Path:
     """Exporte le plan en DXF avec faces directes et calques métier.
 
@@ -520,6 +521,9 @@ def export_dxf_faces(
         face_pairs: Paires de faces issues de ``pair_wall_faces``.
         output_path: Chemin du fichier DXF de sortie.
         config: Configuration optionnelle (non utilisée pour l'instant).
+        openings: Ouvertures détectées par ``detect_all_openings``. Si fourni,
+            utilisé directement sur le calque PORTES/FENETRES. Si ``None``,
+            la détection par gaps entre paires est utilisée en fallback.
 
     Returns:
         Chemin absolu du fichier créé.
@@ -564,13 +568,21 @@ def export_dxf_faces(
     for seg in unpaired:
         _export_unpaired_wall(msp, seg)
 
-    # Détection des ouvertures
-    openings = _detect_openings_from_gaps(local_pairs)
-    for op in openings:
+    # Ouvertures : utiliser celles fournies si disponibles, sinon détection par gaps
+    if openings is not None:
+        local_openings = _convert_external_openings(openings)
+    else:
+        local_openings = _detect_openings_from_gaps(local_pairs)
+
+    for op in local_openings:
         _export_opening(msp, op)
 
+    # Calques PORTES/FENETRES si des ouvertures typées sont présentes
+    if openings:
+        _export_typed_openings(msp, openings)
+
     # Cartouche
-    _add_helper_annotations(msp, local_pairs, unpaired, openings)
+    _add_helper_annotations(msp, local_pairs, unpaired, local_openings)
 
     doc.saveas(output_path)
 
@@ -579,6 +591,110 @@ def export_dxf_faces(
         output_path.name,
         len(local_pairs),
         len(unpaired),
-        len(openings),
+        len(local_openings),
     )
     return output_path.resolve()
+
+
+def _convert_external_openings(openings: list[object]) -> list[_Opening]:
+    """Convertit des Opening (scan2plan.detection.openings) vers _Opening local.
+
+    Args:
+        openings: Liste d'Opening avec start_xy(), end_xy(), normal(), width.
+
+    Returns:
+        Liste de ``_Opening`` exportables.
+    """
+    result: list[_Opening] = []
+    for op in openings:
+        try:
+            sx, sy = op.start_xy()  # type: ignore[union-attr]
+            ex, ey = op.end_xy()  # type: ignore[union-attr]
+            nx, ny = op.normal()  # type: ignore[union-attr]
+            result.append(_Opening(
+                x1=float(sx), y1=float(sy),
+                x2=float(ex), y2=float(ey),
+                width=float(op.width),  # type: ignore[union-attr]
+                wall_normal=(float(nx), float(ny)),
+            ))
+        except Exception as exc:
+            logger.debug("_convert_external_openings : ouverture ignorée (%s).", exc)
+    return result
+
+
+def _export_typed_openings(msp: object, openings: list[object]) -> None:
+    """Exporte les ouvertures sur les calques PORTES et FENETRES avec symboles CAD.
+
+    Porte : jambages (traits perp.) + arc de 90° (battant).
+    Fenêtre : jambages + 3 traits parallèles au mur (coupe fenêtre).
+
+    Args:
+        msp: Model space ezdxf.
+        openings: Liste d'Opening avec type, x1/y1/x2/y2, normal(), width.
+    """
+    import math
+
+    for op in openings:
+        try:
+            op_type = str(getattr(op, "type", "door"))
+            layer = "PORTES" if op_type == "door" else "FENETRES"
+            nx, ny = op.normal()  # type: ignore[union-attr]
+            x1, y1 = float(op.x1), float(op.y1)  # type: ignore[union-attr]
+            x2, y2 = float(op.x2), float(op.y2)  # type: ignore[union-attr]
+            w = float(op.width)  # type: ignore[union-attr]
+            tick = _OPENING_TICK_LENGTH
+
+            # Jambages (communs porte et fenêtre)
+            msp.add_line(  # type: ignore[attr-defined]
+                (x1, y1), (x1 + nx * tick, y1 + ny * tick),
+                dxfattribs={"layer": layer},
+            )
+            msp.add_line(  # type: ignore[attr-defined]
+                (x2, y2), (x2 + nx * tick, y2 + ny * tick),
+                dxfattribs={"layer": layer},
+            )
+
+            # Trait de fermeture entre les têtes de jambages
+            msp.add_line(  # type: ignore[attr-defined]
+                (x1 + nx * tick, y1 + ny * tick),
+                (x2 + nx * tick, y2 + ny * tick),
+                dxfattribs={"layer": layer},
+            )
+
+            if op_type == "door":
+                # Arc de 90° centré sur p1, rayon = largeur de la porte
+                wall_angle = math.degrees(math.atan2(y2 - y1, x2 - x1))
+                normal_angle = math.degrees(math.atan2(ny, nx))
+                # L'arc va de la direction du mur à la direction normale
+                start_a = wall_angle
+                end_a = wall_angle + 90
+                msp.add_arc(  # type: ignore[attr-defined]
+                    center=(x1, y1),
+                    radius=w,
+                    start_angle=start_a,
+                    end_angle=end_a,
+                    dxfattribs={"layer": layer},
+                )
+            else:
+                # 3 traits parallèles au mur entre les jambages (symbole fenêtre)
+                for offset in (0.02, 0.05, 0.08):
+                    p1 = (x1 + nx * offset, y1 + ny * offset)
+                    p2 = (x2 + nx * offset, y2 + ny * offset)
+                    msp.add_line(  # type: ignore[attr-defined]
+                        p1, p2, dxfattribs={"layer": layer},
+                    )
+
+            # Texte largeur
+            cx = (x1 + x2) / 2.0
+            cy = (y1 + y2) / 2.0
+            msp.add_text(  # type: ignore[attr-defined]
+                f"{w:.2f}",
+                height=_TEXT_HEIGHT,
+                dxfattribs={
+                    "layer": layer,
+                    "insert": (cx + nx * (tick + 0.05), cy + ny * (tick + 0.05)),
+                },
+            )
+
+        except Exception as exc:
+            logger.debug("_export_typed_openings : ignorée (%s).", exc)

@@ -1,17 +1,20 @@
 """Détection des ouvertures (portes et fenêtres) le long des murs.
 
-Principe : pour chaque segment de mur confirmé, on extrait le profil de
-densité le long du mur dans chaque slice (HIGH, MID, LOW), puis on cherche
-les zones de faible densité qui caractérisent une ouverture :
+Deux approches disponibles :
 
-- Densité nulle en MID et LOW, présente en HIGH → PORTE
-- Densité nulle en MID, présente en HIGH et LOW → FENÊTRE
+1. ``detect_openings_density`` (recommandée) : utilise les points 2D bruts de
+   chaque slice. Plus robuste car indépendant de la qualité des segments Hough.
+   - PORTE : densité faible en MID et LOW, présente en HIGH.
+   - FENÊTRE : densité faible en MID, présente en HIGH et LOW.
+
+2. ``detect_openings_along_wall`` / ``detect_all_openings`` (legacy) : utilise
+   les DensityMapResult pixelisées. Conservée pour la compatibilité des tests.
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -21,13 +24,12 @@ from scan2plan.utils.coordinate import metric_to_pixel
 
 logger = logging.getLogger(__name__)
 
-# Épaisseur de la bande d'échantillonnage de chaque côté du mur (mètres)
+# ---------------------------------------------------------------------------
+# Dataclass Opening — API unifiée
+# ---------------------------------------------------------------------------
+
 _BAND_HALF_WIDTH = 0.10
-
-# Seuil de densité normalisée en-dessous duquel un pixel est considéré "vide"
 _DENSITY_THRESHOLD_RATIO = 0.15
-
-# Nombre minimal de pixels vides consécutifs pour former une ouverture
 _MIN_GAP_PIXELS = 3
 
 
@@ -35,23 +37,280 @@ _MIN_GAP_PIXELS = 3
 class Opening:
     """Ouverture (porte ou fenêtre) détectée le long d'un mur.
 
+    Deux modes de construction :
+    - Nouvelle API : fournir ``type``, ``x1/y1/x2/y2``, ``width`` directement.
+    - API legacy : fournir ``type``, ``wall_segment``, ``position_start``,
+      ``position_end``, ``width`` — les coordonnées absolues sont calculées
+      automatiquement dans ``__post_init__``.
+
     Attributes:
         type: ``"door"`` ou ``"window"``.
-        wall_segment: Le segment de mur qui contient l'ouverture.
-        position_start: Position du début de l'ouverture le long du mur
-            (mètres depuis la première extrémité du segment).
-        position_end: Position de la fin de l'ouverture le long du mur.
+        x1: Coordonnée X du début de l'ouverture (mètres).
+        y1: Coordonnée Y du début de l'ouverture (mètres).
+        x2: Coordonnée X de la fin de l'ouverture (mètres).
+        y2: Coordonnée Y de la fin de l'ouverture (mètres).
         width: Largeur de l'ouverture (mètres).
-        confidence: Score de confiance 0–1, basé sur la netteté des
-            transitions dans le profil de densité.
+        wall_segment_idx: Indice du mur porteur dans la liste des segments.
+        confidence: Score de confiance 0–1.
+        wall_segment: Segment de mur source (API legacy, optionnel).
+        position_start: Position le long du mur depuis p1 (API legacy).
+        position_end: Position le long du mur jusqu'à la fin (API legacy).
     """
 
     type: str
-    wall_segment: DetectedSegment
-    position_start: float
-    position_end: float
-    width: float
-    confidence: float
+    x1: float = 0.0
+    y1: float = 0.0
+    x2: float = 0.0
+    y2: float = 0.0
+    width: float = 0.0
+    wall_segment_idx: int = -1
+    confidence: float = 1.0
+    # Champs legacy pour la compatibilité avec les tests et writers existants
+    wall_segment: DetectedSegment | None = field(default=None, repr=False)
+    position_start: float = 0.0
+    position_end: float = 0.0
+
+    def __post_init__(self) -> None:
+        """Dérive x1/y1/x2/y2 depuis wall_segment + position si non fournis."""
+        if self.x1 == 0.0 and self.y1 == 0.0 and self.x2 == 0.0 and self.y2 == 0.0:
+            seg = self.wall_segment
+            if seg is not None and seg.length > 1e-9:
+                length = seg.length
+                t_s = self.position_start / length
+                t_e = self.position_end / length
+                self.x1 = seg.x1 + t_s * (seg.x2 - seg.x1)
+                self.y1 = seg.y1 + t_s * (seg.y2 - seg.y1)
+                self.x2 = seg.x1 + t_e * (seg.x2 - seg.x1)
+                self.y2 = seg.y1 + t_e * (seg.y2 - seg.y1)
+        if self.width == 0.0 and self.position_end > self.position_start:
+            self.width = self.position_end - self.position_start
+
+    def start_xy(self) -> tuple[float, float]:
+        """Coordonnées métriques du début de l'ouverture."""
+        return self.x1, self.y1
+
+    def end_xy(self) -> tuple[float, float]:
+        """Coordonnées métriques de la fin de l'ouverture."""
+        return self.x2, self.y2
+
+    def normal(self) -> tuple[float, float]:
+        """Vecteur normal unitaire au mur (perpendiculaire, rotation +90°)."""
+        dx = self.x2 - self.x1
+        dy = self.y2 - self.y1
+        length = max(1e-9, np.hypot(dx, dy))
+        return -dy / length, dx / length
+
+
+# ---------------------------------------------------------------------------
+# Nouvelle API — détection par profil de densité sur points 2D bruts
+# ---------------------------------------------------------------------------
+
+
+def detect_openings_density(
+    wall_segments: list[DetectedSegment],
+    points_high: np.ndarray,
+    points_mid: np.ndarray,
+    points_low: np.ndarray,
+    corridor_width: float = 0.25,
+    bin_length: float = 0.10,
+    density_threshold_ratio: float = 0.15,
+    min_opening_width: float = 0.50,
+    max_opening_width: float = 2.50,
+    min_gap_bins: int = 4,
+) -> list[Opening]:
+    """Détecte les ouvertures par profil de densité sur les points 2D bruts.
+
+    Pour chaque segment de mur (slice HIGH après fusion) :
+    1. Construire un couloir de largeur ``corridor_width`` le long du mur.
+    2. Découper en bins de longueur ``bin_length``.
+    3. Compter les points dans chaque bin pour HIGH, MID, LOW.
+    4. Identifier les zones de faible densité en MID.
+    5. Classifier porte (LOW vide) ou fenêtre (LOW plein).
+
+    Args:
+        wall_segments: Segments de mur après fusion (coordonnées métriques).
+        points_high: Points 2D (N, 2+) de la slice HIGH.
+        points_mid: Points 2D (M, 2+) de la slice MID.
+        points_low: Points 2D (K, 2+) de la slice LOW.
+        corridor_width: Demi-largeur du couloir autour du mur (mètres).
+        bin_length: Longueur de chaque bin (mètres).
+        density_threshold_ratio: Ratio par rapport à la densité moyenne HIGH
+            en-dessous duquel un bin est considéré vide.
+        min_opening_width: Largeur minimale d'une ouverture (mètres).
+        max_opening_width: Largeur maximale d'une ouverture (mètres).
+        min_gap_bins: Nombre minimal de bins consécutifs vides.
+
+    Returns:
+        Liste d'``Opening`` détectées, triées par mur puis par position.
+    """
+    pts_h = _ensure_2d(points_high)
+    pts_m = _ensure_2d(points_mid)
+    pts_l = _ensure_2d(points_low)
+
+    openings: list[Opening] = []
+
+    for seg_idx, seg in enumerate(wall_segments):
+        if seg.length < min_opening_width:
+            continue
+
+        origin, direction, normal_vec = _seg_local_frame(seg)
+        n_bins = max(1, int(round(seg.length / bin_length)))
+        actual_bin = seg.length / n_bins
+
+        prof_h = _compute_density_profile(pts_h, origin, direction, normal_vec, seg.length, n_bins, corridor_width)
+        prof_m = _compute_density_profile(pts_m, origin, direction, normal_vec, seg.length, n_bins, corridor_width)
+        prof_l = _compute_density_profile(pts_l, origin, direction, normal_vec, seg.length, n_bins, corridor_width)
+
+        mean_high = float(np.mean(prof_h)) if prof_h.max() > 0 else 1.0
+        if mean_high < 1e-6:
+            continue
+        threshold = mean_high * density_threshold_ratio
+
+        is_empty_mid = prof_m < threshold
+        gaps = _find_consecutive_gaps(is_empty_mid, min_gap_bins)
+
+        for gap_start, gap_end in gaps:
+            gap_width = (gap_end - gap_start) * actual_bin
+            if gap_width < min_opening_width or gap_width > max_opening_width:
+                continue
+
+            low_in_gap = prof_l[gap_start:gap_end]
+            ratio_empty_low = float(np.mean(low_in_gap < threshold)) if len(low_in_gap) else 0.0
+
+            opening_type = "door" if ratio_empty_low > 0.50 else "window"
+
+            pt_start = origin + direction * (gap_start * actual_bin)
+            pt_end = origin + direction * (gap_end * actual_bin)
+
+            # Confiance : porte = ratio LOW vide, fenêtre = ratio LOW plein
+            conf = ratio_empty_low if opening_type == "door" else 1.0 - ratio_empty_low
+
+            openings.append(Opening(
+                type=opening_type,
+                x1=float(pt_start[0]),
+                y1=float(pt_start[1]),
+                x2=float(pt_end[0]),
+                y2=float(pt_end[1]),
+                width=gap_width,
+                wall_segment_idx=seg_idx,
+                confidence=float(np.clip(conf, 0.0, 1.0)),
+                wall_segment=seg,
+                position_start=gap_start * actual_bin,
+                position_end=gap_end * actual_bin,
+            ))
+
+            logger.debug(
+                "%s w=%.2fm sur mur#%d (low_empty=%.0f%%)",
+                opening_type.upper(), gap_width, seg_idx, ratio_empty_low * 100,
+            )
+
+    n_doors = sum(1 for o in openings if o.type == "door")
+    n_windows = sum(1 for o in openings if o.type == "window")
+    logger.info(
+        "detect_openings_density : %d murs -> %d ouvertures (%dP %dF)",
+        len(wall_segments), len(openings), n_doors, n_windows,
+    )
+    return openings
+
+
+# ---------------------------------------------------------------------------
+# Helpers de la nouvelle approche
+# ---------------------------------------------------------------------------
+
+
+def _ensure_2d(points: np.ndarray) -> np.ndarray:
+    """Retourne les colonnes X,Y d'un tableau (N, 2+) ou vide si vide."""
+    if len(points) == 0:
+        return np.empty((0, 2), dtype=np.float64)
+    return points[:, :2].astype(np.float64)
+
+
+def _seg_local_frame(
+    seg: DetectedSegment,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Retourne (origin, direction, normal) d'un segment comme tableaux NumPy."""
+    origin = np.array([seg.x1, seg.y1], dtype=np.float64)
+    dx = seg.x2 - seg.x1
+    dy = seg.y2 - seg.y1
+    length = max(1e-9, np.hypot(dx, dy))
+    direction = np.array([dx / length, dy / length], dtype=np.float64)
+    normal_vec = np.array([-dy / length, dx / length], dtype=np.float64)
+    return origin, direction, normal_vec
+
+
+def _compute_density_profile(
+    points_2d: np.ndarray,
+    origin: np.ndarray,
+    direction: np.ndarray,
+    normal_vec: np.ndarray,
+    wall_length: float,
+    n_bins: int,
+    corridor_width: float,
+) -> np.ndarray:
+    """Calcule le profil de densité de points le long d'un mur.
+
+    Args:
+        points_2d: Points (N, 2) de la slice.
+        origin: Point de départ du mur.
+        direction: Vecteur direction unitaire du mur.
+        normal_vec: Vecteur normal unitaire.
+        wall_length: Longueur du mur (mètres).
+        n_bins: Nombre de bins.
+        corridor_width: Demi-largeur du couloir (mètres).
+
+    Returns:
+        Array float64 (n_bins,) — nombre de points par bin.
+    """
+    if len(points_2d) == 0:
+        return np.zeros(n_bins, dtype=np.float64)
+
+    delta = points_2d - origin
+    t = delta @ direction
+    d = np.abs(delta @ normal_vec)
+
+    mask = (d < corridor_width) & (t >= -0.05) & (t <= wall_length + 0.05)
+    t_filtered = t[mask]
+
+    if len(t_filtered) == 0:
+        return np.zeros(n_bins, dtype=np.float64)
+
+    edges = np.linspace(0.0, wall_length, n_bins + 1)
+    profile, _ = np.histogram(t_filtered, bins=edges)
+    return profile.astype(np.float64)
+
+
+def _find_consecutive_gaps(
+    is_empty: np.ndarray,
+    min_length: int,
+) -> list[tuple[int, int]]:
+    """Trouve les séquences consécutives de True d'au moins min_length bins.
+
+    Args:
+        is_empty: Masque booléen 1D (True = bin vide).
+        min_length: Longueur minimale pour retenir une séquence.
+
+    Returns:
+        Liste de ``(start_idx, end_idx)`` exclusif (comme range).
+    """
+    gaps: list[tuple[int, int]] = []
+    n = len(is_empty)
+    i = 0
+    while i < n:
+        if is_empty[i]:
+            j = i + 1
+            while j < n and is_empty[j]:
+                j += 1
+            if j - i >= min_length:
+                gaps.append((i, j))
+            i = j
+        else:
+            i += 1
+    return gaps
+
+
+# ---------------------------------------------------------------------------
+# API legacy — détection via DensityMapResult pixelisées
+# ---------------------------------------------------------------------------
 
 
 def detect_openings_along_wall(
@@ -63,35 +322,23 @@ def detect_openings_along_wall(
     min_window_width: float = 0.30,
     max_window_width: float = 2.50,
 ) -> list[Opening]:
-    """Détecte les ouvertures le long d'un segment de mur.
-
-    Algorithme :
-    1. Échantillonner le profil de densité le long du mur pour chaque slice,
-       en intégrant les pixels dans une bande de ±10 cm perpendiculairement
-       au mur.
-    2. Identifier les zones de faible densité dans les slices MID et/ou LOW.
-    3. Classifier chaque zone selon la présence en HIGH vs MID vs LOW.
-    4. Mesurer la largeur et filtrer par dimensions plausibles.
+    """Détecte les ouvertures le long d'un segment de mur (approche legacy DensityMap).
 
     Args:
         wall_segment: Segment de mur de référence.
-        density_maps: Density maps par label de slice (``"high"``, ``"mid"``,
-            ``"low"``). Les clés absentes sont tolérées.
-        binary_images: Images binaires par label. Disponibles pour extension
-            future ; non utilisées directement dans l'algorithme actuel.
+        density_maps: Density maps par label de slice.
+        binary_images: Images binaires par label (non utilisées directement).
         min_door_width: Largeur minimale d'une porte (mètres).
         max_door_width: Largeur maximale d'une porte (mètres).
         min_window_width: Largeur minimale d'une fenêtre (mètres).
         max_window_width: Largeur maximale d'une fenêtre (mètres).
 
     Returns:
-        Liste d'``Opening`` détectées le long du mur, triées par position
-        de début.
+        Liste d'``Opening`` triées par position de début.
     """
     if "high" not in density_maps:
         return []
 
-    # Extraire les profils pour chaque slice disponible
     profiles: dict[str, np.ndarray] = {}
     for label, dmap in density_maps.items():
         profiles[label] = _extract_wall_profile(wall_segment, dmap)
@@ -103,7 +350,6 @@ def detect_openings_along_wall(
     mid_profile = profiles.get("mid", np.array([]))
     low_profile = profiles.get("low", np.array([]))
 
-    # Normaliser les profils pour le seuillage
     high_norm = _normalize_profile(high_profile)
     n = len(high_norm)
     mid_norm = (
@@ -113,45 +359,27 @@ def detect_openings_along_wall(
         _resize_profile(_normalize_profile(low_profile), n) if len(low_profile) else np.zeros(n)
     )
 
-    # Masques de présence/absence à chaque position
     high_present = high_norm > _DENSITY_THRESHOLD_RATIO
     mid_absent = mid_norm <= _DENSITY_THRESHOLD_RATIO
     low_absent = low_norm <= _DENSITY_THRESHOLD_RATIO
 
     resolution = _get_profile_resolution(wall_segment, density_maps)
-
     openings: list[Opening] = []
 
-    # Porte : HIGH présent, MID absent, LOW absent
     door_gaps = _find_gaps(high_present & mid_absent & low_absent)
     for start_px, end_px in door_gaps:
-        opening = _make_opening(
-            "door",
-            wall_segment,
-            start_px,
-            end_px,
-            n,
-            resolution,
-            high_norm,
-            min_door_width,
-            max_door_width,
+        opening = _make_opening_legacy(
+            "door", wall_segment, start_px, end_px, n, resolution, high_norm,
+            min_door_width, max_door_width,
         )
         if opening is not None:
             openings.append(opening)
 
-    # Fenêtre : HIGH présent, MID absent, LOW présent
     window_gaps = _find_gaps(high_present & mid_absent & ~low_absent)
     for start_px, end_px in window_gaps:
-        opening = _make_opening(
-            "window",
-            wall_segment,
-            start_px,
-            end_px,
-            n,
-            resolution,
-            high_norm,
-            min_window_width,
-            max_window_width,
+        opening = _make_opening_legacy(
+            "window", wall_segment, start_px, end_px, n, resolution, high_norm,
+            min_window_width, max_window_width,
         )
         if opening is not None:
             openings.append(opening)
@@ -159,11 +387,8 @@ def detect_openings_along_wall(
     openings.sort(key=lambda o: o.position_start)
 
     logger.debug(
-        "Mur (%.2f, %.2f)→(%.2f, %.2f) : %d ouvertures détectées.",
-        wall_segment.x1,
-        wall_segment.y1,
-        wall_segment.x2,
-        wall_segment.y2,
+        "Mur (%.2f, %.2f)->(%.2f, %.2f) : %d ouvertures.",
+        wall_segment.x1, wall_segment.y1, wall_segment.x2, wall_segment.y2,
         len(openings),
     )
     return openings
@@ -175,18 +400,17 @@ def detect_all_openings(
     binary_images: dict[str, np.ndarray],
     config: dict,
 ) -> list[Opening]:
-    """Détecte les ouvertures sur tous les segments de murs.
+    """Détecte les ouvertures sur tous les segments de murs (approche legacy).
 
     Args:
         wall_segments: Liste des segments de murs confirmés.
         density_maps: Density maps par label de slice.
-        binary_images: Images binaires par label de slice.
-        config: Dictionnaire de configuration avec les clés optionnelles :
-            ``min_door_width``, ``max_door_width``,
+        binary_images: Images binaires par label.
+        config: Clés optionnelles ``min_door_width``, ``max_door_width``,
             ``min_window_width``, ``max_window_width``.
 
     Returns:
-        Liste de toutes les ``Opening`` détectées sur l'ensemble des murs.
+        Liste de toutes les ``Opening`` détectées.
     """
     min_door = float(config.get("min_door_width", 0.60))
     max_door = float(config.get("max_door_width", 1.40))
@@ -196,20 +420,15 @@ def detect_all_openings(
     all_openings: list[Opening] = []
     for seg in wall_segments:
         found = detect_openings_along_wall(
-            seg,
-            density_maps,
-            binary_images,
-            min_door_width=min_door,
-            max_door_width=max_door,
-            min_window_width=min_win,
-            max_window_width=max_win,
+            seg, density_maps, binary_images,
+            min_door_width=min_door, max_door_width=max_door,
+            min_window_width=min_win, max_window_width=max_win,
         )
         all_openings.extend(found)
 
     logger.info(
-        "detect_all_openings : %d murs analysés → %d ouvertures (%d portes, %d fenêtres).",
-        len(wall_segments),
-        len(all_openings),
+        "detect_all_openings : %d murs -> %d ouvertures (%d portes, %d fenetres).",
+        len(wall_segments), len(all_openings),
         sum(1 for o in all_openings if o.type == "door"),
         sum(1 for o in all_openings if o.type == "window"),
     )
@@ -217,7 +436,7 @@ def detect_all_openings(
 
 
 # ---------------------------------------------------------------------------
-# Helpers privés
+# Helpers privés de l'API legacy
 # ---------------------------------------------------------------------------
 
 
@@ -225,54 +444,29 @@ def _extract_wall_profile(
     wall_segment: DetectedSegment,
     dmap: DensityMapResult,
 ) -> np.ndarray:
-    """Extrait le profil de densité intégrée le long d'un segment de mur.
-
-    Échantillonne la density map en n points régulièrement espacés le long
-    du segment. Pour chaque point, intègre les pixels dans une bande de
-    ±``_BAND_HALF_WIDTH`` perpendiculairement au mur.
-
-    Args:
-        wall_segment: Segment de mur.
-        dmap: Density map géoréférencée.
-
-    Returns:
-        Array 1D float64 de longueur n ≈ longueur_mur / résolution.
-        Chaque valeur est la somme des pixels de densité dans la bande.
-    """
+    """Extrait le profil de densité intégrée le long d'un segment de mur."""
     length = wall_segment.length
     if length < dmap.resolution:
         return np.array([])
 
     n_samples = max(1, int(round(length / dmap.resolution)))
-
     dx = wall_segment.x2 - wall_segment.x1
     dy = wall_segment.y2 - wall_segment.y1
     ux, uy = dx / length, dy / length
-    # Direction perpendiculaire (rotation 90°)
     px, py = -uy, ux
 
-    # Nombre de pixels dans la demi-bande perpendiculaire
     band_px = max(1, int(round(_BAND_HALF_WIDTH / dmap.resolution)))
-
     profile = np.zeros(n_samples, dtype=np.float64)
 
     for i in range(n_samples):
         t = i / max(1, n_samples - 1)
         mx = wall_segment.x1 + t * dx
         my = wall_segment.y1 + t * dy
-
         total = 0.0
         for k in range(-band_px, band_px + 1):
             bx = mx + k * dmap.resolution * px
             by = my + k * dmap.resolution * py
-            col, row = metric_to_pixel(
-                bx,
-                by,
-                dmap.x_min,
-                dmap.y_min,
-                dmap.resolution,
-                dmap.height,
-            )
+            col, row = metric_to_pixel(bx, by, dmap.x_min, dmap.y_min, dmap.resolution, dmap.height)
             if 0 <= row < dmap.height and 0 <= col < dmap.width:
                 total += float(dmap.image[row, col])
         profile[i] = total
@@ -281,15 +475,7 @@ def _extract_wall_profile(
 
 
 def _normalize_profile(profile: np.ndarray) -> np.ndarray:
-    """Normalise un profil dans [0, 1] par rapport à son maximum.
-
-    Args:
-        profile: Profil de densité brut.
-
-    Returns:
-        Profil normalisé float64. Retourne un tableau de zéros si le profil
-        est entièrement nul.
-    """
+    """Normalise un profil dans [0, 1] par rapport à son maximum."""
     if len(profile) == 0:
         return np.array([], dtype=np.float64)
     max_val = float(profile.max())
@@ -299,15 +485,7 @@ def _normalize_profile(profile: np.ndarray) -> np.ndarray:
 
 
 def _resize_profile(profile: np.ndarray, target_len: int) -> np.ndarray:
-    """Redimensionne un profil 1D par interpolation linéaire.
-
-    Args:
-        profile: Profil source.
-        target_len: Longueur cible.
-
-    Returns:
-        Profil interpolé de longueur ``target_len``.
-    """
+    """Redimensionne un profil 1D par interpolation linéaire."""
     if len(profile) == 0:
         return np.zeros(target_len, dtype=np.float64)
     if len(profile) == target_len:
@@ -321,15 +499,7 @@ def _get_profile_resolution(
     wall_segment: DetectedSegment,
     density_maps: dict[str, DensityMapResult],
 ) -> float:
-    """Retourne la résolution métrique du profil (mètres/échantillon).
-
-    Args:
-        wall_segment: Segment de mur.
-        density_maps: Density maps disponibles.
-
-    Returns:
-        Mètres par échantillon du profil.
-    """
+    """Retourne la résolution métrique du profil (mètres/échantillon)."""
     dmap = next(iter(density_maps.values()), None)
     if dmap is None:
         return 0.005
@@ -341,12 +511,9 @@ def _get_profile_resolution(
 def _find_gaps(mask: np.ndarray) -> list[tuple[int, int]]:
     """Identifie les plages de True consécutifs dans un masque booléen.
 
-    Args:
-        mask: Tableau booléen 1D.
-
     Returns:
         Liste de ``(start_idx, end_idx)`` (inclus/inclus) pour chaque plage
-        de True d'au moins ``_MIN_GAP_PIXELS`` pixels consécutifs.
+        d'au moins ``_MIN_GAP_PIXELS`` pixels consécutifs.
     """
     gaps: list[tuple[int, int]] = []
     in_gap = False
@@ -367,7 +534,7 @@ def _find_gaps(mask: np.ndarray) -> list[tuple[int, int]]:
     return gaps
 
 
-def _make_opening(
+def _make_opening_legacy(
     opening_type: str,
     wall_segment: DetectedSegment,
     start_px: int,
@@ -378,26 +545,7 @@ def _make_opening(
     min_width: float,
     max_width: float,
 ) -> Opening | None:
-    """Construit un objet Opening depuis des indices de profil.
-
-    Convertit les indices pixel en positions métriques, vérifie les
-    dimensions, et calcule le score de confiance basé sur la netteté
-    des transitions de densité aux bords du gap.
-
-    Args:
-        opening_type: ``"door"`` ou ``"window"``.
-        wall_segment: Segment de mur de référence.
-        start_px: Indice de début du gap dans le profil (inclus).
-        end_px: Indice de fin du gap dans le profil (inclus).
-        profile_len: Longueur totale du profil en pixels.
-        resolution: Mètres par échantillon du profil.
-        high_norm: Profil normalisé de la slice haute.
-        min_width: Largeur minimale acceptable (mètres).
-        max_width: Largeur maximale acceptable (mètres).
-
-    Returns:
-        ``Opening`` si les dimensions sont valides, ``None`` sinon.
-    """
+    """Construit un Opening depuis des indices de profil (API legacy)."""
     pos_start = start_px * resolution
     pos_end = (end_px + 1) * resolution
     width = pos_end - pos_start
@@ -405,24 +553,33 @@ def _make_opening(
     if width < min_width or width > max_width:
         return None
 
-    # Confiance : amplitude des transitions de densité aux bords du gap
     left_idx = max(0, start_px - 1)
     right_idx = min(profile_len - 1, end_px + 1)
-
     left_val = float(high_norm[left_idx]) if left_idx < len(high_norm) else 0.0
     gap_left_val = float(high_norm[start_px]) if start_px < len(high_norm) else 0.0
     right_val = float(high_norm[right_idx]) if right_idx < len(high_norm) else 0.0
     gap_right_val = float(high_norm[end_px]) if end_px < len(high_norm) else 0.0
-
     left_drop = left_val - gap_left_val
     right_drop = right_val - gap_right_val
     confidence = float(np.clip((left_drop + right_drop) / 2.0, 0.0, 1.0))
 
+    # Coordonnées absolues
+    seg = wall_segment
+    length = seg.length
+    t_start = pos_start / max(1e-9, length)
+    t_end = pos_end / max(1e-9, length)
+    x1 = seg.x1 + t_start * (seg.x2 - seg.x1)
+    y1 = seg.y1 + t_start * (seg.y2 - seg.y1)
+    x2 = seg.x1 + t_end * (seg.x2 - seg.x1)
+    y2 = seg.y1 + t_end * (seg.y2 - seg.y1)
+
     return Opening(
         type=opening_type,
+        x1=x1, y1=y1, x2=x2, y2=y2,
+        width=width,
+        wall_segment_idx=-1,
+        confidence=confidence,
         wall_segment=wall_segment,
         position_start=pos_start,
         position_end=pos_end,
-        width=width,
-        confidence=confidence,
     )

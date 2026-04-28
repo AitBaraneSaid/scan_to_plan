@@ -45,6 +45,17 @@ wall_pairing:
   typical_wall_thickness: 0.15
   min_segment_length: 0.10
   corridor_intersection_threshold: 0.05
+openings:
+  corridor_width: 0.25          # Demi-largeur du couloir autour du mur (m)
+  bin_length: 0.10              # Longueur de chaque bin (m)
+  density_threshold_ratio: 0.15 # Ratio de densité sous lequel un bin est vide
+  min_opening_width: 0.50       # Largeur minimale d'une ouverture (m)
+  max_opening_width: 2.50       # Largeur maximale d'une ouverture (m)
+  min_gap_bins: 4               # Nombre min de bins consécutifs vides (40cm min)
+  min_door_width: 0.60          # Compatibilité API legacy
+  max_door_width: 1.40
+  min_window_width: 0.30
+  max_window_width: 2.50
 dxf:
   version: R2013
   layers:

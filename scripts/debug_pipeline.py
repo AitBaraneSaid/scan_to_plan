@@ -54,6 +54,7 @@ sys.path.insert(0, str(_REPO_ROOT / "src"))
 from scan2plan.config import ScanConfig
 from scan2plan.detection.line_detection import DetectedSegment, detect_lines_hough
 from scan2plan.detection.morphology import binarize_density_map, morphological_cleanup
+from scan2plan.detection.openings import Opening, detect_openings_density, _compute_density_profile
 from scan2plan.detection.multi_slice_filter import (
     classify_segments,
     get_door_candidates,
@@ -437,23 +438,27 @@ def step0_preprocessing(
     print("\n[Etape 0] Chargement et pretraitement...")
     t0 = time.monotonic()
 
-    # Lecture
-    points_raw = read_point_cloud(input_path)
-    print(f"  Points bruts          : {len(points_raw):>12,}")
+    # Bypass open3d si .npy déjà prétraité avec floor/ceiling explicites
+    is_npy = input_path.suffix.lower() == ".npy"
+    has_overrides = floor_z_override is not None and ceiling_z_override is not None
+    if is_npy and has_overrides:
+        points = np.load(input_path)
+        print(f"  Points NPY (cache)    : {len(points):>12,}  (downsampling/SOR sautés)")
+    else:
+        # Lecture
+        points_raw = read_point_cloud(input_path)
+        print(f"  Points bruts          : {len(points_raw):>12,}")
 
-    # Downsampling
-    cfg_pre = cfg.preprocessing
-    points = voxel_downsample(points_raw, cfg_pre.voxel_size)
-    print(f"  Apres downsampling    : {len(points):>12,}  (voxel={cfg_pre.voxel_size*100:.0f}mm)")
+        # Downsampling
+        cfg_pre = cfg.preprocessing
+        points = voxel_downsample(points_raw, cfg_pre.voxel_size)
+        print(f"  Apres downsampling    : {len(points):>12,}  (voxel={cfg_pre.voxel_size*100:.0f}mm)")
 
-    # SOR
-    points = remove_statistical_outliers(points, cfg_pre.sor_k_neighbors, cfg_pre.sor_std_ratio)
-    print(f"  Apres SOR             : {len(points):>12,}")
+        # SOR
+        points = remove_statistical_outliers(points, cfg_pre.sor_k_neighbors, cfg_pre.sor_std_ratio)
+        print(f"  Apres SOR             : {len(points):>12,}")
 
-    # --- Detection structure batiment ---
-    structure = detect_building_structure(points, min_height=2.20, max_height=3.80)
-
-    # --- Override manuel ou selection automatique ---
+    # --- Detection structure batiment + selection ---
     if floor_z_override is not None and ceiling_z_override is not None:
         h = ceiling_z_override - floor_z_override
         selected = FloorCeiling(
@@ -463,8 +468,10 @@ def step0_preprocessing(
             floor_level=HorizontalLevel(z=floor_z_override, point_count=0, histogram_height=0),
             ceiling_level=HorizontalLevel(z=ceiling_z_override, point_count=0, histogram_height=0),
         )
+        structure = BuildingStructure(floors=[selected], levels=[selected.floor_level, selected.ceiling_level], num_floors=1)
         print(f"\n  Override manuel : sol={floor_z_override:+.3f}m  plafond={ceiling_z_override:+.3f}m")
     else:
+        structure = detect_building_structure(points, min_height=2.20, max_height=3.80)
         selected = structure.select(floor_index)
 
     z_floor = selected.floor_z
@@ -500,7 +507,7 @@ def step0_preprocessing(
         print(f"      {name}: Z={z_abs:+.2f}m  ({z_rel:.2f}m au-dessus du sol)")
 
     # Image histogramme Z
-    _plot_z_histogram_structure(points_raw, structure, selected, output_dir / "00_nuage_stats.png")
+    _plot_z_histogram_structure(points, structure, selected, output_dir / "00_nuage_stats.png")
     print(f"  Temps : {time.monotonic()-t0:.1f} s")
     return points_floor, selected, structure
 
@@ -788,12 +795,12 @@ def step4_microfusion(
     output_dir: Path,
     bbox: tuple[float, float, float, float] | None = None,
 ) -> list[DetectedSegment]:
-    """Fusion avec gap ≤ 5 cm.
+    """Fusion avec gap <= 5 cm.
 
     Returns:
-        Segments après micro-fusion.
+        Segments apres micro-fusion.
     """
-    print("\n[Étape 4] Micro-fusion (gap ≤ 5 cm)...")
+    print("\n[Etape 4] Micro-fusion (gap <= 5 cm)...")
     t0 = time.monotonic()
     cfg_sf = cfg.segment_fusion
     fused = fuse_collinear_segments(wall_segs, cfg_sf.angle_tolerance_deg,
@@ -1127,6 +1134,247 @@ def step9_corners(
 
 
 # ---------------------------------------------------------------------------
+# Étape 9b — Détection des ouvertures
+# ---------------------------------------------------------------------------
+
+def step9b_openings(
+    wall_segs: list[DetectedSegment],
+    density_maps: dict[str, DensityMapResult],
+    dmap_ref: DensityMapResult,
+    output_dir: Path,
+    cfg: ScanConfig,
+    slices_xy: dict[str, np.ndarray] | None = None,
+    bbox: tuple[float, float, float, float] | None = None,
+) -> list[Opening]:
+    """Détecte les ouvertures par profil de densité sur les points 2D bruts.
+
+    Si ``slices_xy`` est fourni, utilise ``detect_openings_density`` (approche
+    robuste sur points bruts). Sinon, fallback sur ``detect_all_openings``
+    (approche legacy via DensityMapResult pixelisées).
+
+    Args:
+        wall_segs: Murs confirmés après topologie (étape 9).
+        density_maps: Density maps des 3 slices (high, mid, low).
+        dmap_ref: Density map de référence pour la visualisation.
+        output_dir: Répertoire de sortie.
+        cfg: Configuration du pipeline.
+        slices_xy: Points 3D (N, 3+) par label de slice. Colonnes 0,1 = X,Y.
+        bbox: Bounding box de zoom.
+
+    Returns:
+        Liste des ouvertures détectées.
+    """
+    print("\n[Etape 9b] Detection des ouvertures...")
+    t0 = time.monotonic()
+
+    cfg_op = cfg._data.get("openings", {})
+
+    if slices_xy is not None and "high" in slices_xy:
+        pts_h = slices_xy.get("high", np.empty((0, 2)))
+        pts_m = slices_xy.get("mid", np.empty((0, 2)))
+        pts_l = slices_xy.get("low", np.empty((0, 2)))
+        openings = detect_openings_density(
+            wall_segs,
+            pts_h, pts_m, pts_l,
+            corridor_width=float(cfg_op.get("corridor_width", 0.25)),
+            bin_length=float(cfg_op.get("bin_length", 0.10)),
+            density_threshold_ratio=float(cfg_op.get("density_threshold_ratio", 0.15)),
+            min_opening_width=float(cfg_op.get("min_opening_width", 0.50)),
+            max_opening_width=float(cfg_op.get("max_opening_width", 2.50)),
+            min_gap_bins=int(cfg_op.get("min_gap_bins", 4)),
+        )
+        print("  (mode: points 2D bruts)")
+    else:
+        from scan2plan.detection.openings import detect_all_openings
+        openings = detect_all_openings(wall_segs, density_maps, {}, cfg_op)
+        print("  (mode: density map legacy)")
+        slices_xy = {}
+
+    n_doors = sum(1 for o in openings if o.type == "door")
+    n_windows = sum(1 for o in openings if o.type == "window")
+    print(f"  Portes detectees     : {n_doors}")
+    print(f"  Fenetres detectees   : {n_windows}")
+    print(f"  Total ouvertures     : {len(openings)}")
+
+    for o in openings:
+        print(f"    {o.type:8s}  largeur={o.width:.2f}m  "
+              f"({o.x1:.2f},{o.y1:.2f}) -> ({o.x2:.2f},{o.y2:.2f})  conf={o.confidence:.2f}")
+
+    _plot_openings_with_profiles(
+        wall_segs, openings, dmap_ref, slices_xy,
+        output_dir / "09b_openings.png", bbox,
+    )
+    print(f"  Temps : {time.monotonic()-t0:.1f} s")
+    return openings
+
+
+def _plot_openings_with_profiles(
+    wall_segs: list[DetectedSegment],
+    openings: list[Opening],
+    dmap_ref: DensityMapResult,
+    slices_xy: dict[str, np.ndarray],
+    output_path: Path,
+    bbox: tuple[float, float, float, float] | None = None,
+) -> None:
+    """Plan d'ouvertures (gauche) + profils de densité pour les murs avec ouvertures (droite)."""
+    from scan2plan.detection.openings import _ensure_2d, _seg_local_frame
+
+    has_profiles = bool(slices_xy)
+    fig_w = 20 if has_profiles else 12
+    fig = plt.figure(figsize=(fig_w, 12), facecolor=_FACECOLOR)
+
+    # Axe plan (toujours présent)
+    ax_plan_rect = [0.02, 0.02, 0.54, 0.96] if has_profiles else [0.02, 0.02, 0.96, 0.96]
+    ax = fig.add_axes(ax_plan_rect)
+    ax.set_facecolor(_FACECOLOR)
+    _ax_background(ax, dmap_ref)
+    _draw_segs(ax, wall_segs, dmap_ref, color="white", linewidth=1.5)
+
+    n_doors = sum(1 for o in openings if o.type == "door")
+    n_windows = sum(1 for o in openings if o.type == "window")
+    door_patch = mpatches.Patch(color="red", label=f"Portes ({n_doors})")
+    win_patch = mpatches.Patch(color="deepskyblue", label=f"Fenetres ({n_windows})")
+
+    for op in openings:
+        color = "red" if op.type == "door" else "deepskyblue"
+        c1, r1 = metric_to_pixel(op.x1, op.y1, dmap_ref.x_min, dmap_ref.y_min,
+                                  dmap_ref.resolution, dmap_ref.height)
+        c2, r2 = metric_to_pixel(op.x2, op.y2, dmap_ref.x_min, dmap_ref.y_min,
+                                  dmap_ref.resolution, dmap_ref.height)
+        ax.plot([c1, c2], [r1, r2], color=color, linewidth=5, alpha=0.90, solid_capstyle="round")
+        mx, my = (c1 + c2) / 2, (r1 + r2) / 2
+        ax.annotate(
+            f"{op.width * 100:.0f}cm",
+            xy=(mx, my), fontsize=8, color=color,
+            ha="center", va="bottom", fontweight="bold",
+            bbox={"boxstyle": "round,pad=0.2", "facecolor": "black", "alpha": 0.7},
+        )
+
+    _apply_bbox_zoom(ax, dmap_ref, bbox)
+    ax.legend(handles=[door_patch, win_patch], loc="upper right",
+              facecolor="#222222", labelcolor="white", fontsize=10)
+    ax.set_title(
+        f"09b — Ouvertures  |  {n_doors} portes  {n_windows} fenetres",
+        color="white", fontsize=13, pad=6,
+    )
+
+    # Profils de densité pour les murs avec ouvertures
+    if has_profiles:
+        pts_h = _ensure_2d(slices_xy.get("high", np.empty((0, 2))))
+        pts_m = _ensure_2d(slices_xy.get("mid", np.empty((0, 2))))
+        pts_l = _ensure_2d(slices_xy.get("low", np.empty((0, 2))))
+
+        # Sélectionner les murs avec ouvertures (max 3)
+        wall_idxs_with_openings: list[int] = []
+        seen: set[int] = set()
+        for op in openings:
+            idx = op.wall_segment_idx
+            if idx >= 0 and idx not in seen:
+                seen.add(idx)
+                wall_idxs_with_openings.append(idx)
+
+        n_profiles = min(3, len(wall_idxs_with_openings))
+        for k, seg_idx in enumerate(wall_idxs_with_openings[:n_profiles]):
+            seg = wall_segs[seg_idx]
+            origin, direction, normal_vec = _seg_local_frame(seg)
+            n_bins = max(4, int(round(seg.length / 0.05)))
+
+            ph = _compute_density_profile(pts_h, origin, direction, normal_vec, seg.length, n_bins, 0.25)
+            pm = _compute_density_profile(pts_m, origin, direction, normal_vec, seg.length, n_bins, 0.25)
+            pl = _compute_density_profile(pts_l, origin, direction, normal_vec, seg.length, n_bins, 0.25)
+
+            x_axis = np.linspace(0.0, seg.length, n_bins)
+            top = 0.96 - k * 0.32
+            ax_p = fig.add_axes([0.58, top - 0.28, 0.40, 0.26])
+            ax_p.set_facecolor("#111111")
+            ax_p.plot(x_axis, ph, color="lime", linewidth=1.5, label="HIGH")
+            ax_p.plot(x_axis, pm, color="yellow", linewidth=1.5, label="MID")
+            ax_p.plot(x_axis, pl, color="orange", linewidth=1.5, label="LOW")
+
+            # Seuil de densité
+            mean_h = float(np.mean(ph)) if ph.max() > 0 else 1.0
+            threshold = mean_h * 0.15
+            ax_p.axhline(threshold, color="white", linewidth=0.8, linestyle="--", alpha=0.5)
+
+            # Zones d'ouvertures sur ce mur
+            for op in openings:
+                if op.wall_segment_idx != seg_idx:
+                    continue
+                color = "red" if op.type == "door" else "deepskyblue"
+                t_s = op.position_start
+                t_e = op.position_end
+                ax_p.axvspan(t_s, t_e, alpha=0.25, color=color)
+                mid_t = (t_s + t_e) / 2
+                y_top = ax_p.get_ylim()[1] if ax_p.get_ylim()[1] > 0 else max(ph.max(), pm.max(), pl.max(), 1)
+                ax_p.text(mid_t, y_top * 0.85, f"{op.type}\n{op.width * 100:.0f}cm",
+                          ha="center", fontsize=7, color=color)
+
+            ax_p.set_title(f"Mur #{seg_idx}  ({seg.length:.1f}m)", fontsize=9, color="white", pad=2)
+            ax_p.tick_params(colors="gray", labelsize=7)
+            ax_p.spines[:].set_color("gray")
+            ax_p.legend(fontsize=7, loc="upper right", facecolor="#222222",
+                        labelcolor="white", framealpha=0.7)
+            for label in ax_p.get_xticklabels() + ax_p.get_yticklabels():
+                label.set_color("gray")
+
+    _save_fig(fig, output_path)
+
+
+def _plot_final_with_openings(
+    final_segs: list[DetectedSegment],
+    face_pairs: list[FacePair],
+    openings: list[Opening],
+    colors: list[str],
+    dmap_ref: DensityMapResult,
+    output_path: Path,
+    bbox: tuple[float, float, float, float] | None = None,
+) -> None:
+    """Image finale : murs colorés par calque + ouvertures en rouge/bleu."""
+    fig, ax = plt.subplots(figsize=(12, 12), facecolor=_FACECOLOR)
+    _ax_background(ax, dmap_ref)
+    _draw_segs(ax, final_segs, dmap_ref, color=colors, linewidth=_LINEWIDTH)
+
+    # Tracer les ouvertures
+    for op in openings:
+        color = "red" if op.type == "door" else "deepskyblue"
+        sx, sy = op.start_xy()
+        ex, ey = op.end_xy()
+        c1, r1 = metric_to_pixel(sx, sy, dmap_ref.x_min, dmap_ref.y_min,
+                                  dmap_ref.resolution, dmap_ref.height)
+        c2, r2 = metric_to_pixel(ex, ey, dmap_ref.x_min, dmap_ref.y_min,
+                                  dmap_ref.resolution, dmap_ref.height)
+        ax.plot([c1, c2], [r1, r2], color=color, linewidth=4, alpha=0.85,
+                solid_capstyle="round")
+        mx, my = (c1 + c2) / 2, (r1 + r2) / 2
+        ax.annotate(
+            f"{op.width * 100:.0f}cm",
+            xy=(mx, my),
+            fontsize=8, color=color, ha="center", va="bottom", fontweight="bold",
+            bbox={"boxstyle": "round,pad=0.2", "facecolor": "black", "alpha": 0.7},
+        )
+
+    _apply_bbox_zoom(ax, dmap_ref, bbox)
+
+    n_doors = sum(1 for o in openings if o.type == "door")
+    n_windows = sum(1 for o in openings if o.type == "window")
+    legend_handles = [
+        mpatches.Patch(color="white", label=f"MURS_PORTEURS ({sum(1 for fp in face_pairs if fp.thickness > 0.12)*2})"),
+        mpatches.Patch(color="#00FF88", label=f"CLOISONS ({sum(1 for fp in face_pairs if fp.thickness <= 0.12)*2})"),
+        mpatches.Patch(color="#00FFFF", label=f"MURS_SIMPLE"),
+        mpatches.Patch(color="red", label=f"PORTES ({n_doors})"),
+        mpatches.Patch(color="deepskyblue", label=f"FENETRES ({n_windows})"),
+    ]
+    ax.legend(handles=legend_handles, loc="upper right",
+              facecolor="#222222", labelcolor="white", fontsize=9)
+    ax.set_title(
+        f"10 — Final  |  {len(final_segs)} murs  {len(face_pairs)} paires  "
+        f"{n_doors}P {n_windows}F",
+        color="white", fontsize=13, pad=6,
+    )
+    _save_fig(fig, output_path)
+
+
+# ---------------------------------------------------------------------------
 # Étape 10 — Résultat final
 # ---------------------------------------------------------------------------
 
@@ -1134,6 +1382,7 @@ def step10_final(
     final_segs: list[DetectedSegment],
     face_pairs: list[FacePair],
     hough_segs: list[DetectedSegment],
+    openings: list[Opening],
     dmap_ref: DensityMapResult,
     output_dir: Path,
     output_dxf: Path,
@@ -1145,6 +1394,7 @@ def step10_final(
         final_segs: Segments finaux après topologie.
         face_pairs: Paires de faces.
         hough_segs: Segments Hough bruts (pour la comparaison).
+        openings: Ouvertures détectées (portes et fenêtres).
         dmap_ref: Density map de référence.
         output_dir: Répertoire de sortie.
         output_dxf: Chemin du DXF de sortie.
@@ -1152,16 +1402,14 @@ def step10_final(
     print("\n[Étape 10] Export final...")
     t0 = time.monotonic()
 
-    # Export DXF
-    export_dxf_faces(final_segs, face_pairs, output_dxf)
+    # Export DXF avec ouvertures
+    export_dxf_faces(final_segs, face_pairs, output_dxf, openings=openings)
 
     # Couleurs par calque DXF
     _PARTITION_THRESHOLD = 0.12
-    paired_ids: set[int] = set()
     paired_thick: dict[int, float] = {}
     for fp in face_pairs:
         for face in (fp.face_a, fp.face_b):
-            paired_ids.add(id(face))
             paired_thick[id(face)] = fp.thickness
 
     colors_final = []
@@ -1174,12 +1422,10 @@ def step10_final(
         else:
             colors_final.append("#00FF88")     # CLOISONS
 
-    plot_segments_on_density(
-        dmap_ref, final_segs,
-        f"10 — Final  |  {len(final_segs)} segments  {len(face_pairs)} paires",
-        output_dir / "10_final.png",
-        colors=colors_final,
-        bbox=bbox,
+    # Image finale avec ouvertures superposées
+    _plot_final_with_openings(
+        final_segs, face_pairs, openings, colors_final, dmap_ref,
+        output_dir / "10_final.png", bbox,
     )
 
     plot_comparison(
@@ -1194,7 +1440,10 @@ def step10_final(
         color_after="white",
         bbox=bbox,
     )
+    n_doors = sum(1 for o in openings if o.type == "door")
+    n_windows = sum(1 for o in openings if o.type == "window")
     print(f"  DXF exporté : {output_dxf.name}")
+    print(f"  Ouvertures  : {n_doors} portes  {n_windows} fenêtres")
     print(f"  Temps : {time.monotonic()-t0:.1f} s")
 
 
@@ -1280,10 +1529,16 @@ def _write_recap_txt(output_path: Path, stats: dict) -> None:
     lines += [
         f"  Segments non pairés     : {stats.get('n_unpaired', 0):>6}",
         "",
+        "OUVERTURES",
+        f"  Portes détectées        : {stats.get('n_doors', 0):>6}",
+        f"  Fenêtres détectées      : {stats.get('n_windows', 0):>6}",
+        "",
         "CALQUES DXF",
         f"  MURS_PORTEURS           : {stats.get('n_porteurs', 0):>6} segments",
         f"  CLOISONS                : {stats.get('n_cloisons', 0):>6} segments",
         f"  MURS_SIMPLE             : {stats.get('n_unpaired', 0):>6} segments",
+        f"  PORTES                  : {stats.get('n_doors', 0):>6} ouvertures",
+        f"  FENETRES                : {stats.get('n_windows', 0):>6} ouvertures",
         "",
         sep,
         f"Temps total : {stats.get('elapsed', 0):.1f} secondes",
@@ -1477,11 +1732,27 @@ def run_debug_pipeline(
         final_segs = regularized
 
     # ------------------------------------------------------------------
+    # Étape 9b — Détection des ouvertures
+    # ------------------------------------------------------------------
+    openings: list[Opening] = []
+    try:
+        openings = step9b_openings(
+            final_segs, density_maps, dmap_ref, output_dir, cfg,
+            slices_xy=slices_xy, bbox=bbox,
+        )
+        n_doors = sum(1 for o in openings if o.type == "door")
+        n_windows = sum(1 for o in openings if o.type == "window")
+        stats.update({"n_doors": n_doors, "n_windows": n_windows})
+    except Exception as exc:
+        print(f"  [ERREUR étape 9b] {exc}")
+
+    # ------------------------------------------------------------------
     # Étape 10 — Export final
     # ------------------------------------------------------------------
     output_dxf = output_dir / "plan.dxf"
     try:
-        step10_final(final_segs, face_pairs, high_segs, dmap_ref, output_dir, output_dxf, bbox=bbox)
+        step10_final(final_segs, face_pairs, high_segs, openings, dmap_ref,
+                     output_dir, output_dxf, bbox=bbox)
     except Exception as exc:
         print(f"  [ERREUR étape 10] {exc}")
 
@@ -1499,7 +1770,7 @@ def run_debug_pipeline(
         output_dir / "06_regularization.png",
         output_dir / "07_pairing.png",
         output_dir / "08_snap.png",
-        output_dir / "09_corners.png",
+        output_dir / "09b_openings.png",
         output_dir / "10_final.png",
     ]
     _recap_titles = [
@@ -1511,7 +1782,7 @@ def run_debug_pipeline(
         "06 Régularisation",
         "07 Pairing",
         "08 Snap",
-        "09 Coins",
+        "09b Ouvertures",
         "10 Final",
     ]
     step11_recap(output_dir, stats, _recap_images, _recap_titles)
