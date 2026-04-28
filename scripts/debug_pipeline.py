@@ -1329,28 +1329,25 @@ def _plot_final_with_openings(
     output_path: Path,
     bbox: tuple[float, float, float, float] | None = None,
 ) -> None:
-    """Image finale : murs colorés par calque + ouvertures en rouge/bleu."""
+    """Image finale : murs coupés par calque + annotation texte dans les gaps."""
     fig, ax = plt.subplots(figsize=(12, 12), facecolor=_FACECOLOR)
     _ax_background(ax, dmap_ref)
+    # final_segs contient déjà les segments coupés — les gaps sont visibles
     _draw_segs(ax, final_segs, dmap_ref, color=colors, linewidth=_LINEWIDTH)
 
-    # Tracer les ouvertures
+    # Annoter les ouvertures : texte dans le gap (pas de rectangle)
     for op in openings:
         color = "red" if op.type == "door" else "deepskyblue"
-        sx, sy = op.start_xy()
-        ex, ey = op.end_xy()
-        c1, r1 = metric_to_pixel(sx, sy, dmap_ref.x_min, dmap_ref.y_min,
-                                  dmap_ref.resolution, dmap_ref.height)
-        c2, r2 = metric_to_pixel(ex, ey, dmap_ref.x_min, dmap_ref.y_min,
-                                  dmap_ref.resolution, dmap_ref.height)
-        ax.plot([c1, c2], [r1, r2], color=color, linewidth=4, alpha=0.85,
-                solid_capstyle="round")
-        mx, my = (c1 + c2) / 2, (r1 + r2) / 2
+        # Centre du gap en coordonnées pixel
+        cx_m = (op.x1 + op.x2) / 2
+        cy_m = (op.y1 + op.y2) / 2
+        cx_px, cy_px = metric_to_pixel(cx_m, cy_m, dmap_ref.x_min, dmap_ref.y_min,
+                                       dmap_ref.resolution, dmap_ref.height)
         ax.annotate(
             f"{op.width * 100:.0f}cm",
-            xy=(mx, my),
-            fontsize=8, color=color, ha="center", va="bottom", fontweight="bold",
-            bbox={"boxstyle": "round,pad=0.2", "facecolor": "black", "alpha": 0.7},
+            xy=(cx_px, cy_px),
+            fontsize=7, color=color, ha="center", va="center", fontweight="bold",
+            bbox={"boxstyle": "round,pad=0.15", "facecolor": "black", "alpha": 0.75},
         )
 
     _apply_bbox_zoom(ax, dmap_ref, bbox)
@@ -1360,14 +1357,14 @@ def _plot_final_with_openings(
     legend_handles = [
         mpatches.Patch(color="white", label=f"MURS_PORTEURS ({sum(1 for fp in face_pairs if fp.thickness > 0.12)*2})"),
         mpatches.Patch(color="#00FF88", label=f"CLOISONS ({sum(1 for fp in face_pairs if fp.thickness <= 0.12)*2})"),
-        mpatches.Patch(color="#00FFFF", label=f"MURS_SIMPLE"),
+        mpatches.Patch(color="#00FFFF", label="MURS_SIMPLE"),
         mpatches.Patch(color="red", label=f"PORTES ({n_doors})"),
         mpatches.Patch(color="deepskyblue", label=f"FENETRES ({n_windows})"),
     ]
     ax.legend(handles=legend_handles, loc="upper right",
               facecolor="#222222", labelcolor="white", fontsize=9)
     ax.set_title(
-        f"10 — Final  |  {len(final_segs)} murs  {len(face_pairs)} paires  "
+        f"10 — Final  |  {len(final_segs)} seg (coupes)  {len(face_pairs)} paires  "
         f"{n_doors}P {n_windows}F",
         color="white", fontsize=13, pad=6,
     )
@@ -1379,7 +1376,7 @@ def _plot_final_with_openings(
 # ---------------------------------------------------------------------------
 
 def step10_final(
-    final_segs: list[DetectedSegment],
+    segs_for_export: list[DetectedSegment],
     face_pairs: list[FacePair],
     hough_segs: list[DetectedSegment],
     openings: list[Opening],
@@ -1391,40 +1388,49 @@ def step10_final(
     """Export DXF et images finales.
 
     Args:
-        final_segs: Segments finaux après topologie.
-        face_pairs: Paires de faces.
+        segs_for_export: Segments coupés aux ouvertures (pour le DXF et les PNG).
+        face_pairs: Paires de faces (pour les calques DXF).
         hough_segs: Segments Hough bruts (pour la comparaison).
         openings: Ouvertures détectées (portes et fenêtres).
         dmap_ref: Density map de référence.
-        output_dir: Répertoire de sortie.
+        output_dir: Repertoire de sortie.
         output_dxf: Chemin du DXF de sortie.
     """
-    print("\n[Étape 10] Export final...")
+    print("\n[Etape 10] Export final...")
     t0 = time.monotonic()
 
-    # Export DXF avec ouvertures
-    export_dxf_faces(final_segs, face_pairs, output_dxf, openings=openings)
+    # Export DXF : segments coupés + annotations ouvertures
+    # face_pairs est utilisé pour les calques MURS_PORTEURS/CLOISONS
+    export_dxf_faces(segs_for_export, face_pairs, output_dxf, openings=openings)
 
-    # Couleurs par calque DXF
+    # Couleurs par calque DXF : matching par coordonnées (tolérance 10cm)
+    # car les segments coupés n'ont plus le même id() que les faces des paires
     _PARTITION_THRESHOLD = 0.12
-    paired_thick: dict[int, float] = {}
-    for fp in face_pairs:
-        for face in (fp.face_a, fp.face_b):
-            paired_thick[id(face)] = fp.thickness
+    _TOL = 0.10
+
+    def _find_thickness(seg) -> float | None:
+        """Cherche l'épaisseur du segment dans les paires par coordonnées."""
+        for fp in face_pairs:
+            for face in (fp.face_a, fp.face_b):
+                d_fwd = abs(seg.x1 - face.x1) + abs(seg.y1 - face.y1)
+                d_rev = abs(seg.x1 - face.x2) + abs(seg.y1 - face.y2)
+                if min(d_fwd, d_rev) < _TOL:
+                    return fp.thickness
+        return None
 
     colors_final = []
-    for seg in final_segs:
-        t = paired_thick.get(id(seg))
+    for seg in segs_for_export:
+        t = _find_thickness(seg)
         if t is None:
-            colors_final.append("#00FFFF")     # MURS_SIMPLE
+            colors_final.append("#00FFFF")
         elif t > _PARTITION_THRESHOLD:
-            colors_final.append("white")       # MURS_PORTEURS
+            colors_final.append("white")
         else:
-            colors_final.append("#00FF88")     # CLOISONS
+            colors_final.append("#00FF88")
 
-    # Image finale avec ouvertures superposées
+    # Image finale : murs coupés + texte dans les gaps
     _plot_final_with_openings(
-        final_segs, face_pairs, openings, colors_final, dmap_ref,
+        segs_for_export, face_pairs, openings, colors_final, dmap_ref,
         output_dir / "10_final.png", bbox,
     )
 
@@ -1432,9 +1438,9 @@ def step10_final(
         dmap_ref,
         hough_segs[:len([s for s in hough_segs if s.source_slice == "high"])
                    or len(hough_segs)],
-        final_segs,
+        segs_for_export,
         f"Hough brut  ({len(hough_segs)} seg)",
-        f"Final  ({len(final_segs)} seg)",
+        f"Final coupe  ({len(segs_for_export)} seg)",
         output_dir / "10_final_vs_hough.png",
         color_before="#00FF00",
         color_after="white",
@@ -1442,8 +1448,8 @@ def step10_final(
     )
     n_doors = sum(1 for o in openings if o.type == "door")
     n_windows = sum(1 for o in openings if o.type == "window")
-    print(f"  DXF exporté : {output_dxf.name}")
-    print(f"  Ouvertures  : {n_doors} portes  {n_windows} fenêtres")
+    print(f"  DXF exporte : {output_dxf.name}")
+    print(f"  Ouvertures  : {n_doors} portes  {n_windows} fenetres")
     print(f"  Temps : {time.monotonic()-t0:.1f} s")
 
 
@@ -1744,14 +1750,32 @@ def run_debug_pipeline(
         n_windows = sum(1 for o in openings if o.type == "window")
         stats.update({"n_doors": n_doors, "n_windows": n_windows})
     except Exception as exc:
-        print(f"  [ERREUR étape 9b] {exc}")
+        print(f"  [ERREUR etape 9b] {exc}")
+
+    # ------------------------------------------------------------------
+    # Étape 9c — Découpe des murs aux ouvertures
+    # ------------------------------------------------------------------
+    segs_for_export = final_segs
+    try:
+        from scan2plan.detection.openings import cut_walls_at_openings
+        if openings:
+            print("\n[Etape 9c] Decoupe des murs aux ouvertures...")
+            segs_for_export = cut_walls_at_openings(
+                final_segs, openings, face_pairs, min_piece_length=0.05
+            )
+            n_cut = len(segs_for_export) - len(final_segs)
+            print(f"  Segments avant : {len(final_segs)}")
+            print(f"  Segments apres : {len(segs_for_export)}  (+{n_cut} morceaux)")
+    except Exception as exc:
+        print(f"  [ERREUR etape 9c] {exc}")
+        import traceback; traceback.print_exc()
 
     # ------------------------------------------------------------------
     # Étape 10 — Export final
     # ------------------------------------------------------------------
     output_dxf = output_dir / "plan.dxf"
     try:
-        step10_final(final_segs, face_pairs, high_segs, openings, dmap_ref,
+        step10_final(segs_for_export, face_pairs, high_segs, openings, dmap_ref,
                      output_dir, output_dxf, bbox=bbox)
     except Exception as exc:
         print(f"  [ERREUR étape 10] {exc}")
@@ -1794,12 +1818,12 @@ def run_debug_pipeline(
     print("TERMINÉ")
     print(f"  Résultats dans   : {output_dir}")
     print(f"  DXF              : {output_dxf.name}")
-    print(f"  Segments final   : {len(final_segs)}")
+    print(f"  Segments final   : {len(final_segs)} -> {len(segs_for_export)} (apres decoupe)")
     print(f"  Paires de faces  : {len(face_pairs)}")
     if stats.get("seg_steps"):
         n_hough = stats["seg_steps"][0][1]
         retention = len(final_segs) / n_hough * 100 if n_hough else 0
-        print(f"  Rétention        : {len(final_segs)}/{n_hough}  ({retention:.0f}%)")
+        print(f"  Retention        : {len(final_segs)}/{n_hough}  ({retention:.0f}%)")
     print(f"  Temps total      : {stats['elapsed']:.1f} s")
     print("=" * 62)
 

@@ -583,3 +583,183 @@ def _make_opening_legacy(
         position_start=pos_start,
         position_end=pos_end,
     )
+
+
+# ---------------------------------------------------------------------------
+# Découpe des murs aux ouvertures
+# ---------------------------------------------------------------------------
+
+
+def cut_walls_at_openings(
+    segments: list,
+    openings: list[Opening],
+    face_pairs: list,
+    min_piece_length: float = 0.05,
+) -> list:
+    """Coupe les segments de mur aux emplacements des ouvertures.
+
+    Pour chaque ouverture, identifie le segment porteur (via ``wall_segment_idx``)
+    et sa face pairée (via ``face_pairs``), puis découpe chaque face en morceaux
+    séparés par le gap de l'ouverture.
+
+    Args:
+        segments: Tous les segments après topologie (DetectedSegment ou Segment).
+        openings: Ouvertures détectées avec ``wall_segment_idx`` renseigné.
+        face_pairs: Paires de faces (FacePair) pour identifier la 2e face.
+        min_piece_length: Longueur minimale d'un morceau conservé (mètres).
+
+    Returns:
+        Nouvelle liste de segments avec les murs coupés aux ouvertures.
+    """
+    from collections import defaultdict
+
+    cuts_by_seg: dict[int, list[Opening]] = defaultdict(list)
+
+    for opening in openings:
+        idx = opening.wall_segment_idx
+        if idx < 0 or idx >= len(segments):
+            continue
+        cuts_by_seg[idx].append(opening)
+
+        paired_idx = _find_paired_index(idx, segments, face_pairs)
+        if paired_idx is not None:
+            cuts_by_seg[paired_idx].append(opening)
+
+    cut_indices = set(cuts_by_seg.keys())
+    result: list = []
+    for i, seg in enumerate(segments):
+        if i not in cut_indices:
+            result.append(seg)
+        else:
+            result.extend(_split_segment_at_openings(seg, cuts_by_seg[i], min_piece_length))
+
+    return result
+
+
+def _find_paired_index(
+    seg_idx: int,
+    segments: list,
+    face_pairs: list,
+    coord_tol: float = 0.10,
+) -> int | None:
+    """Cherche l'index de la face pairée d'un segment dans la liste segments.
+
+    Parcourt les face_pairs et compare les coordonnées (tolérance 10 cm).
+
+    Args:
+        seg_idx: Index du segment source dans ``segments``.
+        segments: Liste de tous les segments.
+        face_pairs: Liste de FacePair (avec .face_a, .face_b).
+        coord_tol: Tolérance de distance pour identifier le même segment.
+
+    Returns:
+        Index de la face pairée, ou None si non trouvé.
+    """
+    seg = segments[seg_idx]
+
+    def _dist(s1, s2) -> float:
+        d_fwd = abs(s1.x1 - s2.x1) + abs(s1.y1 - s2.y1) + abs(s1.x2 - s2.x2) + abs(s1.y2 - s2.y2)
+        d_rev = abs(s1.x1 - s2.x2) + abs(s1.y1 - s2.y2) + abs(s1.x2 - s2.x1) + abs(s1.y2 - s2.y1)
+        return min(d_fwd, d_rev)
+
+    for pair in face_pairs:
+        fa, fb = pair.face_a, pair.face_b
+        # Vérifier si ce segment correspond à face_a → chercher face_b
+        if _dist(seg, fa) < coord_tol:
+            for j, s in enumerate(segments):
+                if j != seg_idx and _dist(s, fb) < coord_tol:
+                    return j
+        # Vérifier si ce segment correspond à face_b → chercher face_a
+        elif _dist(seg, fb) < coord_tol:
+            for j, s in enumerate(segments):
+                if j != seg_idx and _dist(s, fa) < coord_tol:
+                    return j
+    return None
+
+
+def _split_segment_at_openings(
+    seg,
+    openings: list[Opening],
+    min_piece_length: float,
+) -> list:
+    """Découpe un segment en retirant les zones d'ouverture.
+
+    Projette chaque ouverture sur l'axe du segment, trie et fusionne les zones
+    de coupe, puis retourne les morceaux restants.
+
+    Args:
+        seg: Segment à découper (DetectedSegment ou Segment).
+        openings: Ouvertures à retirer de ce segment.
+        min_piece_length: Morceaux plus courts que ce seuil sont ignorés.
+
+    Returns:
+        Liste de segments du même type que ``seg``.
+    """
+    dx = seg.x2 - seg.x1
+    dy = seg.y2 - seg.y1
+    seg_len = float(np.hypot(dx, dy))
+    if seg_len < 1e-9:
+        return [seg]
+
+    ux, uy = dx / seg_len, dy / seg_len
+    origin = np.array([seg.x1, seg.y1])
+
+    # Projeter chaque ouverture → intervalles [t_start, t_end] sur l'axe du segment
+    cut_zones: list[tuple[float, float]] = []
+    for op in openings:
+        t1 = float((op.x1 - seg.x1) * ux + (op.y1 - seg.y1) * uy)
+        t2 = float((op.x2 - seg.x1) * ux + (op.y2 - seg.y1) * uy)
+        t_s = max(0.0, min(t1, t2))
+        t_e = min(seg_len, max(t1, t2))
+        if t_e > t_s + 0.01:
+            cut_zones.append((t_s, t_e))
+
+    if not cut_zones:
+        return [seg]
+
+    cut_zones.sort(key=lambda c: c[0])
+
+    # Fusionner les zones qui se chevauchent
+    merged: list[tuple[float, float]] = [cut_zones[0]]
+    for t_s, t_e in cut_zones[1:]:
+        if t_s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], t_e))
+        else:
+            merged.append((t_s, t_e))
+
+    # Construire les morceaux conservés (entre les coupures)
+    pieces = []
+    cursor = 0.0
+    for t_s, t_e in merged:
+        if t_s - cursor >= min_piece_length:
+            p1 = origin + np.array([ux, uy]) * cursor
+            p2 = origin + np.array([ux, uy]) * t_s
+            pieces.append(_make_seg(seg, float(p1[0]), float(p1[1]), float(p2[0]), float(p2[1])))
+        cursor = t_e
+
+    if seg_len - cursor >= min_piece_length:
+        p1 = origin + np.array([ux, uy]) * cursor
+        p2 = origin + np.array([ux, uy]) * seg_len
+        pieces.append(_make_seg(seg, float(p1[0]), float(p1[1]), float(p2[0]), float(p2[1])))
+
+    return pieces if pieces else [seg]
+
+
+def _make_seg(template, x1: float, y1: float, x2: float, y2: float):
+    """Crée un nouveau segment du même type que ``template`` avec de nouvelles coordonnées."""
+    cls = type(template)
+    try:
+        # Segment (wall_pairing) : a label, confidence, source_slice
+        return cls(
+            x1=x1, y1=y1, x2=x2, y2=y2,
+            label=getattr(template, "label", "wall"),
+            confidence=template.confidence,
+            source_slice=template.source_slice,
+        )
+    except TypeError:
+        # DetectedSegment : pas de label
+        return cls(
+            x1=x1, y1=y1, x2=x2, y2=y2,
+            source_slice=template.source_slice,
+            confidence=template.confidence,
+        )

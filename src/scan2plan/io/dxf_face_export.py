@@ -623,17 +623,16 @@ def _convert_external_openings(openings: list[object]) -> list[_Opening]:
 
 
 def _export_typed_openings(msp: object, openings: list[object]) -> None:
-    """Exporte les ouvertures sur les calques PORTES et FENETRES avec symboles CAD.
+    """Annote les ouvertures sur les calques PORTES et FENETRES.
 
-    Porte : jambages (traits perp.) + arc de 90° (battant).
-    Fenêtre : jambages + 3 traits parallèles au mur (coupe fenêtre).
+    Les murs sont déjà coupés — on ajoute uniquement le texte de largeur
+    centré dans le gap, sur le calque PORTES (rouge) ou FENETRES (bleu).
+    Le technicien ajoute lui-même les symboles (arc, battant) dans AutoCAD.
 
     Args:
         msp: Model space ezdxf.
         openings: Liste d'Opening avec type, x1/y1/x2/y2, normal(), width.
     """
-    import math
-
     for op in openings:
         try:
             op_type = str(getattr(op, "type", "door"))
@@ -642,57 +641,17 @@ def _export_typed_openings(msp: object, openings: list[object]) -> None:
             x1, y1 = float(op.x1), float(op.y1)  # type: ignore[union-attr]
             x2, y2 = float(op.x2), float(op.y2)  # type: ignore[union-attr]
             w = float(op.width)  # type: ignore[union-attr]
-            tick = _OPENING_TICK_LENGTH
 
-            # Jambages (communs porte et fenêtre)
-            msp.add_line(  # type: ignore[attr-defined]
-                (x1, y1), (x1 + nx * tick, y1 + ny * tick),
-                dxfattribs={"layer": layer},
-            )
-            msp.add_line(  # type: ignore[attr-defined]
-                (x2, y2), (x2 + nx * tick, y2 + ny * tick),
-                dxfattribs={"layer": layer},
-            )
-
-            # Trait de fermeture entre les têtes de jambages
-            msp.add_line(  # type: ignore[attr-defined]
-                (x1 + nx * tick, y1 + ny * tick),
-                (x2 + nx * tick, y2 + ny * tick),
-                dxfattribs={"layer": layer},
-            )
-
-            if op_type == "door":
-                # Arc de 90° centré sur p1, rayon = largeur de la porte
-                wall_angle = math.degrees(math.atan2(y2 - y1, x2 - x1))
-                normal_angle = math.degrees(math.atan2(ny, nx))
-                # L'arc va de la direction du mur à la direction normale
-                start_a = wall_angle
-                end_a = wall_angle + 90
-                msp.add_arc(  # type: ignore[attr-defined]
-                    center=(x1, y1),
-                    radius=w,
-                    start_angle=start_a,
-                    end_angle=end_a,
-                    dxfattribs={"layer": layer},
-                )
-            else:
-                # 3 traits parallèles au mur entre les jambages (symbole fenêtre)
-                for offset in (0.02, 0.05, 0.08):
-                    p1 = (x1 + nx * offset, y1 + ny * offset)
-                    p2 = (x2 + nx * offset, y2 + ny * offset)
-                    msp.add_line(  # type: ignore[attr-defined]
-                        p1, p2, dxfattribs={"layer": layer},
-                    )
-
-            # Texte largeur
+            # Texte largeur centré dans le gap, décalé perpendiculairement
             cx = (x1 + x2) / 2.0
             cy = (y1 + y2) / 2.0
+            offset = 0.10
             msp.add_text(  # type: ignore[attr-defined]
-                f"{w:.2f}",
+                f"{w * 100:.0f}cm",
                 height=_TEXT_HEIGHT,
                 dxfattribs={
                     "layer": layer,
-                    "insert": (cx + nx * (tick + 0.05), cy + ny * (tick + 0.05)),
+                    "insert": (cx + nx * offset, cy + ny * offset),
                 },
             )
 
