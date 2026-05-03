@@ -763,3 +763,120 @@ def _make_seg(template, x1: float, y1: float, x2: float, y2: float):
             source_slice=template.source_slice,
             confidence=template.confidence,
         )
+
+
+# ---------------------------------------------------------------------------
+# Jambages — relie les deux faces d'un mur aux bords des ouvertures
+# ---------------------------------------------------------------------------
+
+
+def _seg_matches(seg, face, coord_tol: float = 0.03) -> bool:
+    """Vérifie si ``seg`` correspond à ``face`` par proximité de coordonnées."""
+    d_fwd = abs(seg.x1 - face.x1) + abs(seg.y1 - face.y1)
+    d_rev = abs(seg.x1 - face.x2) + abs(seg.y1 - face.y2)
+    return min(d_fwd, d_rev) < coord_tol
+
+
+def create_jamb_segments(
+    openings: list[Opening],
+    segments: list,
+    face_pairs: list,
+) -> list:
+    """Crée les segments de jambage pour chaque ouverture pairée.
+
+    Pour chaque ouverture sur un mur pairé :
+    1. Trouve le mur porteur par ``wall_segment_id`` (stable), puis par idx.
+    2. Trouve la face pairée via ``face_pairs`` en cherchant par seg_id.
+    3. Crée un segment reliant les deux faces à chaque bord de l'ouverture.
+
+    Chaque ouverture pairée produit 2 jambages (un par bord). Les ouvertures
+    sur des murs non pairés sont ignorées.
+
+    Args:
+        openings: Ouvertures détectées avec ``wall_segment_id`` renseigné.
+        segments: Liste de tous les segments originaux (AVANT découpe).
+        face_pairs: Paires de faces (FacePair) pour identifier la 2e face.
+
+    Returns:
+        Liste de segments représentant les jambages (même type que ``segments``),
+        avec ``label="jamb"``.
+    """
+    jambs: list = []
+
+    # Index par seg_id pour la recherche O(1)
+    seg_by_id: dict[int, object] = {}
+    for seg in segments:
+        sid = getattr(seg, "seg_id", -1)
+        if sid >= 0:
+            seg_by_id[sid] = seg
+
+    # Index FacePair par seg_id des deux faces
+    pair_by_id: dict[int, object] = {}
+    for pair in face_pairs:
+        fa_id = getattr(pair.face_a, "seg_id", -1)
+        fb_id = getattr(pair.face_b, "seg_id", -1)
+        if fa_id >= 0:
+            pair_by_id[fa_id] = pair
+        if fb_id >= 0:
+            pair_by_id[fb_id] = pair
+
+    for opening in openings:
+        # Résoudre le mur porteur par ID puis par index
+        seg_id = getattr(opening, "wall_segment_id", -1)
+        wall_seg = seg_by_id.get(seg_id) if seg_id >= 0 else None
+        if wall_seg is None:
+            idx = opening.wall_segment_idx
+            if 0 <= idx < len(segments):
+                wall_seg = segments[idx]
+        if wall_seg is None:
+            continue
+
+        # Trouver la paire par ID du mur
+        wall_id = getattr(wall_seg, "seg_id", -1)
+        pair = pair_by_id.get(wall_id)
+        if pair is None:
+            # Fallback : recherche par coordonnées
+            for p in face_pairs:
+                if _seg_matches(wall_seg, p.face_a) or _seg_matches(wall_seg, p.face_b):
+                    pair = p
+                    break
+        if pair is None:
+            continue
+
+        # Face opposée
+        wall_is_a = _seg_matches(wall_seg, pair.face_a)
+        paired_face = pair.face_b if wall_is_a else pair.face_a
+
+        # Offset = normale unitaire au mur × épaisseur (perpendiculaire garanti)
+        dx = wall_seg.x2 - wall_seg.x1
+        dy = wall_seg.y2 - wall_seg.y1
+        seg_length = max(float(np.hypot(dx, dy)), 1e-9)
+        normal = np.array([-dy, dx]) / seg_length
+        offset = normal * pair.thickness
+        # Corriger le signe : l'offset doit pointer vers la face opposée
+        mid_a = np.array([(wall_seg.x1 + wall_seg.x2) / 2.0,
+                          (wall_seg.y1 + wall_seg.y2) / 2.0])
+        mid_b = np.array([(paired_face.x1 + paired_face.x2) / 2.0,
+                          (paired_face.y1 + paired_face.y2) / 2.0])
+        if np.dot(offset, mid_b - mid_a) < 0:
+            offset = -offset
+
+        # Projeter les bords de l'ouverture sur la droite du mur
+        p1 = np.array([wall_seg.x1, wall_seg.y1])
+        direction = np.array([dx, dy]) / seg_length
+        for pt_raw in (np.array([opening.x1, opening.y1]),
+                       np.array([opening.x2, opening.y2])):
+            t = float(np.dot(pt_raw - p1, direction))
+            pt_a = p1 + t * direction   # projeté sur le mur
+            pt_b = pt_a + offset        # face opposée
+            jamb = _make_seg(wall_seg,
+                             float(pt_a[0]), float(pt_a[1]),
+                             float(pt_b[0]), float(pt_b[1]))
+            try:
+                jamb.label = "jamb"
+            except AttributeError:
+                pass
+            jambs.append(jamb)
+
+    logger.debug("create_jamb_segments : %d ouvertures -> %d jambages", len(openings), len(jambs))
+    return jambs

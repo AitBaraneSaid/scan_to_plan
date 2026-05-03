@@ -1757,7 +1757,7 @@ def run_debug_pipeline(
     # ------------------------------------------------------------------
     segs_for_export = final_segs
     try:
-        from scan2plan.detection.openings import cut_walls_at_openings
+        from scan2plan.detection.openings import cut_walls_at_openings, create_jamb_segments
         if openings:
             print("\n[Etape 9c] Decoupe des murs aux ouvertures...")
             segs_for_export = cut_walls_at_openings(
@@ -1766,6 +1766,10 @@ def run_debug_pipeline(
             n_cut = len(segs_for_export) - len(final_segs)
             print(f"  Segments avant : {len(final_segs)}")
             print(f"  Segments apres : {len(segs_for_export)}  (+{n_cut} morceaux)")
+
+            jamb_segs = create_jamb_segments(openings, final_segs, face_pairs)
+            print(f"  Jambages crees : {len(jamb_segs)}")
+            segs_for_export = segs_for_export + jamb_segs
     except Exception as exc:
         print(f"  [ERREUR etape 9c] {exc}")
         import traceback; traceback.print_exc()
