@@ -613,6 +613,13 @@ def cut_walls_at_openings(
     """
     from collections import defaultdict
 
+    # Index seg_id → index dans segments, construit une seule fois
+    sid_to_idx: dict[int, int] = {}
+    for j, s in enumerate(segments):
+        sid = getattr(s, "seg_id", -1)
+        if sid >= 0:
+            sid_to_idx[sid] = j
+
     cuts_by_seg: dict[int, list[Opening]] = defaultdict(list)
 
     for opening in openings:
@@ -621,7 +628,7 @@ def cut_walls_at_openings(
             continue
         cuts_by_seg[idx].append(opening)
 
-        paired_idx = _find_paired_index(idx, segments, face_pairs)
+        paired_idx = _find_paired_index(idx, segments, face_pairs, sid_to_idx=sid_to_idx)
         if paired_idx is not None:
             cuts_by_seg[paired_idx].append(opening)
 
@@ -641,22 +648,50 @@ def _find_paired_index(
     segments: list,
     face_pairs: list,
     coord_tol: float = 0.10,
+    sid_to_idx: dict[int, int] | None = None,
 ) -> int | None:
     """Cherche l'index de la face pairée d'un segment dans la liste segments.
 
-    Parcourt les face_pairs et compare les coordonnées (tolérance 10 cm).
+    Stratégie en deux passes :
+    1. Par seg_id (stable à travers snap/corners) — O(N) fiable.
+    2. Fallback par coordonnées (tolérance coord_tol) si les seg_id manquent.
 
     Args:
         seg_idx: Index du segment source dans ``segments``.
         segments: Liste de tous les segments.
         face_pairs: Liste de FacePair (avec .face_a, .face_b).
-        coord_tol: Tolérance de distance pour identifier le même segment.
+        coord_tol: Tolérance de distance pour le fallback coordonnées (m).
+        sid_to_idx: Index pré-construit seg_id → index (évite de le reconstruire).
 
     Returns:
         Index de la face pairée, ou None si non trouvé.
     """
     seg = segments[seg_idx]
+    seg_sid = getattr(seg, "seg_id", -1)
 
+    # Passe 1 : recherche par seg_id — robuste après snap/corners
+    if seg_sid >= 0:
+        # Utiliser l'index pré-construit ou le construire si non fourni
+        if sid_to_idx is None:
+            sid_to_idx = {}
+            for j, s in enumerate(segments):
+                sid = getattr(s, "seg_id", -1)
+                if sid >= 0:
+                    sid_to_idx[sid] = j
+
+        for pair in face_pairs:
+            fa_sid = getattr(pair.face_a, "seg_id", -1)
+            fb_sid = getattr(pair.face_b, "seg_id", -1)
+            if fa_sid == seg_sid and fb_sid >= 0:
+                j = sid_to_idx.get(fb_sid)
+                if j is not None and j != seg_idx:
+                    return j
+            elif fb_sid == seg_sid and fa_sid >= 0:
+                j = sid_to_idx.get(fa_sid)
+                if j is not None and j != seg_idx:
+                    return j
+
+    # Passe 2 : fallback coordonnées (seg_id absents ou non trouvés)
     def _dist(s1, s2) -> float:
         d_fwd = abs(s1.x1 - s2.x1) + abs(s1.y1 - s2.y1) + abs(s1.x2 - s2.x2) + abs(s1.y2 - s2.y2)
         d_rev = abs(s1.x1 - s2.x2) + abs(s1.y1 - s2.y2) + abs(s1.x2 - s2.x1) + abs(s1.y2 - s2.y1)
@@ -664,12 +699,10 @@ def _find_paired_index(
 
     for pair in face_pairs:
         fa, fb = pair.face_a, pair.face_b
-        # Vérifier si ce segment correspond à face_a → chercher face_b
         if _dist(seg, fa) < coord_tol:
             for j, s in enumerate(segments):
                 if j != seg_idx and _dist(s, fb) < coord_tol:
                     return j
-        # Vérifier si ce segment correspond à face_b → chercher face_a
         elif _dist(seg, fb) < coord_tol:
             for j, s in enumerate(segments):
                 if j != seg_idx and _dist(s, fa) < coord_tol:
