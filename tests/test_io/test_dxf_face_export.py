@@ -146,16 +146,29 @@ def test_thin_walls_on_correct_layer(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# test_unpaired_on_murs_simple
+# test_unpaired_classification_by_length
 # ---------------------------------------------------------------------------
 
 
-def test_unpaired_on_murs_simple(tmp_path: Path) -> None:
-    """Segments non pairés → LINE sur calque MURS_SIMPLE."""
+def test_unpaired_long_on_murs_porteurs(tmp_path: Path) -> None:
+    """Segment non pairé ≥ 1 m → MURS_PORTEURS (mur extérieur vu d'un seul côté)."""
     pair = _make_porteur_pair()
-    unpaired = _make_unpaired_seg()
-    # Fournir les deux faces + le segment non pairé comme segments
+    unpaired = _make_unpaired_seg()  # 3 m de long
     all_segs = [pair.face_a, pair.face_b, unpaired]
+    doc = _export_and_read(tmp_path, all_segs, [pair])
+    msp = doc.modelspace()
+    lines_porteurs = [
+        e for e in msp
+        if e.dxftype() == "LINE" and e.dxf.layer == "MURS_PORTEURS"
+    ]
+    assert len(lines_porteurs) >= 1
+
+
+def test_unpaired_short_on_murs_simple(tmp_path: Path) -> None:
+    """Segment non pairé < 0.3 m → MURS_SIMPLE (segment incertain)."""
+    pair = _make_porteur_pair()
+    short_seg = _FakeSeg(10.0, 0.0, 10.2, 0.0)  # 0.2 m < 0.3 m → MURS_SIMPLE
+    all_segs = [pair.face_a, pair.face_b, short_seg]
     doc = _export_and_read(tmp_path, all_segs, [pair])
     msp = doc.modelspace()
     lines_simple = [

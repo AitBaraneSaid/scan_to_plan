@@ -28,6 +28,11 @@ segment_fusion:
   angle_tolerance_deg: 3.0
   perpendicular_dist: 0.015
   max_gap: 0.1
+macro_fusion:
+  enabled: true
+  angle_tolerance_deg: 3.0
+  perpendicular_dist: 0.040  # 4 cm — couvre le bruit Hough sur raster 5mm/px (était 2cm, trop strict)
+  max_gap: 0.25              # 25 cm — couvre les gaps aux intersections et aux portes
 regularization:
   snap_tolerance_deg: 5.0
   alignment_tolerance: 0.02

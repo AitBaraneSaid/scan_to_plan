@@ -619,6 +619,7 @@ def find_wall_pairs(
         "find_wall_pairs Phase 2 : %d validées, %d rejetées (corridor)",
         len(validated), n_rejected_corridor,
     )
+    print(f"  [DIAG pairing] Phase2: {len(validated)} valides, {n_rejected_corridor} rejetees corridor")
 
     # ------------------------------------------------------------------
     # Phase 3 — Résolution gloutonne des conflits

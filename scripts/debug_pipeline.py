@@ -16,6 +16,7 @@ Sorties (dans output_dir/) :
     05_cleanup.png             Gardés (blanc) / supprimés (rouge pointillé)
     06_regularization.png      Segments régularisés + directions dominantes
     06_angle_histogram.png     Histogramme angulaire avec pics
+    06b_macrofusion.png        Après macro-fusion post-régularisation (orange)
     07_pairing.png             Paires par couleur, non pairés en gris
     07_pairing_thickness.png   Paires colorées par épaisseur
     08_snap.png                Après snap, cercles jaunes aux points de snap
@@ -60,7 +61,7 @@ from scan2plan.detection.multi_slice_filter import (
     get_door_candidates,
     match_segments_across_slices,
 )
-from scan2plan.detection.segment_fusion import fuse_collinear_segments
+from scan2plan.detection.segment_fusion import fuse_collinear_segments, fuse_with_intersection_guard
 from scan2plan.io.dxf_face_export import export_dxf_faces
 from scan2plan.io.readers import read_point_cloud
 from scan2plan.preprocessing.downsampling import voxel_downsample
@@ -87,6 +88,7 @@ from scan2plan.vectorization.light_topology import (
     apply_light_topology,
     close_corners,
     snap_endpoints,
+    snap_t_junctions,
 )
 from scan2plan.vectorization.wall_pairing import (
     FacePair,
@@ -952,6 +954,172 @@ def _plot_angle_histogram(
 
 
 # ---------------------------------------------------------------------------
+# Étape 6b — Macro-fusion post-régularisation
+# ---------------------------------------------------------------------------
+
+def _debug_blocker(
+    s1: DetectedSegment,
+    s2: DetectedSegment,
+    all_segs: list[DetectedSegment],
+    idx1: int,
+    idx2: int,
+) -> None:
+    """Affiche quel segment perpendiculaire bloque la fusion de s1 et s2."""
+    _EPSILON = 1e-9
+    dx = s1.x2 - s1.x1
+    dy = s1.y2 - s1.y1
+    length = float(np.hypot(dx, dy))
+    if length < _EPSILON:
+        return
+    ux, uy = dx / length, dy / length
+
+    def proj(x: float, y: float) -> float:
+        return x * ux + y * uy
+
+    p1_min = min(proj(s1.x1, s1.y1), proj(s1.x2, s1.y2))
+    p1_max = max(proj(s1.x1, s1.y1), proj(s1.x2, s1.y2))
+    p2_min = min(proj(s2.x1, s2.y1), proj(s2.x2, s2.y2))
+    p2_max = max(proj(s2.x1, s2.y1), proj(s2.x2, s2.y2))
+
+    gap_start = min(p1_max, p2_min) - 0.03
+    gap_end = max(p1_min, p2_max) + 0.03
+    if gap_start >= gap_end:
+        gap_start, gap_end = min(p1_max, p2_max) - 0.03, max(p1_min, p2_min) + 0.03
+
+    perp_tol = 0.08
+    for k, s3 in enumerate(all_segs):
+        if k == idx1 or k == idx2:
+            continue
+        s3_len = float(np.hypot(s3.x2 - s3.x1, s3.y2 - s3.y1))
+        if s3_len < _EPSILON:
+            continue
+        dot = abs((s3.x2 - s3.x1) * ux + (s3.y2 - s3.y1) * uy) / s3_len
+        ang = float(np.degrees(np.arccos(min(1.0, dot))))
+        if ang < 60.0:
+            continue
+        for ep_label, ex, ey in [("p1", s3.x1, s3.y1), ("p2", s3.x2, s3.y2)]:
+            p_ep = proj(ex, ey)
+            if gap_start <= p_ep <= gap_end:
+                dist_perp = abs((ey - s1.y1) * ux - (ex - s1.x1) * uy)
+                if dist_perp < perp_tol:
+                    print(f"      BLOCKER #{k} {ep_label}=({ex:.2f},{ey:.2f}) "
+                          f"ang={ang:.0f}deg dist_perp={dist_perp*100:.1f}cm "
+                          f"s3=({s3.x1:.2f},{s3.y1:.2f})-({s3.x2:.2f},{s3.y2:.2f}) L={s3.length:.2f}m")
+
+
+def _diagnose_unfused_pairs(
+    segs: list[DetectedSegment],
+    angle_tol_deg: float,
+    perp_dist: float,
+    max_gap: float,
+) -> None:
+    """Affiche les paires quasi-colinéaires non fusionnées avec les métriques de blocage."""
+    from scan2plan.utils.geometry import (
+        angle_between_segments,
+        perpendicular_distance_segment_to_segment,
+        segments_overlap_or_gap,
+    )
+    from scan2plan.detection.segment_fusion import _intersection_blocks
+
+    angle_tol_rad = float(np.deg2rad(angle_tol_deg))
+    blocked_by_guard = []
+    fail_perp = []
+    fail_gap = []
+
+    for i, s1 in enumerate(segs):
+        for j in range(i + 1, len(segs)):
+            s2 = segs[j]
+            angle = angle_between_segments(s1.as_tuple(), s2.as_tuple())
+            d = perpendicular_distance_segment_to_segment(s1.as_tuple(), s2.as_tuple())
+            gap = segments_overlap_or_gap(s1.as_tuple(), s2.as_tuple())
+
+            if angle > angle_tol_rad:
+                continue  # pas colinéaires — normal
+            if d > perp_dist:
+                if d < 0.05 and gap < max_gap:  # proche mais trop écarté perpendiculairement
+                    fail_perp.append((i, j, angle, d, gap))
+                continue
+            if gap > max_gap:
+                if gap < 1.0:  # gap raisonnable mais trop grand
+                    fail_gap.append((i, j, angle, d, gap))
+                continue
+            # Tous critères OK → vérifier le garde
+            if _intersection_blocks(s1, s2, segs, i, j):
+                blocked_by_guard.append((i, j, angle, d, gap))
+
+    if blocked_by_guard:
+        print(f"\n  [DIAGNOSTIC] {len(blocked_by_guard)} paires bloquees par intersection_guard :")
+        for i, j, ang, d, gap in blocked_by_guard[:10]:
+            s1, s2 = segs[i], segs[j]
+            print(f"    #{i}+#{j} ang={np.degrees(ang):.1f}deg perp={d*100:.1f}cm gap={gap*100:.1f}cm")
+            print(f"      s1=({s1.x1:.2f},{s1.y1:.2f})-({s1.x2:.2f},{s1.y2:.2f}) L={s1.length:.2f}m")
+            print(f"      s2=({s2.x1:.2f},{s2.y1:.2f})-({s2.x2:.2f},{s2.y2:.2f}) L={s2.length:.2f}m")
+            _debug_blocker(s1, s2, segs, i, j)
+    if fail_perp:
+        print(f"\n  [DIAGNOSTIC] {len(fail_perp)} paires colineaires bloquees par dist perp (> {perp_dist*100:.0f}cm) :")
+        for i, j, ang, d, gap in fail_perp[:10]:
+            s1, s2 = segs[i], segs[j]
+            print(f"    #{i}+#{j} ang={np.degrees(ang):.1f}deg perp={d*100:.1f}cm gap={gap*100:.1f}cm")
+            print(f"      s1=({s1.x1:.2f},{s1.y1:.2f})-({s1.x2:.2f},{s1.y2:.2f}) L={s1.length:.2f}m")
+            print(f"      s2=({s2.x1:.2f},{s2.y1:.2f})-({s2.x2:.2f},{s2.y2:.2f}) L={s2.length:.2f}m")
+    if fail_gap:
+        print(f"\n  [DIAGNOSTIC] {len(fail_gap)} paires colineaires bloquees par gap (> {max_gap*100:.0f}cm) :")
+        for i, j, ang, d, gap in fail_gap[:10]:
+            s1, s2 = segs[i], segs[j]
+            print(f"    #{i}+#{j} ang={np.degrees(ang):.1f}deg perp={d*100:.1f}cm gap={gap*100:.1f}cm")
+            print(f"      s1=({s1.x1:.2f},{s1.y1:.2f})-({s1.x2:.2f},{s1.y2:.2f}) L={s1.length:.2f}m")
+            print(f"      s2=({s2.x1:.2f},{s2.y1:.2f})-({s2.x2:.2f},{s2.y2:.2f}) L={s2.length:.2f}m")
+    if not blocked_by_guard and not fail_perp and not fail_gap:
+        print("  [DIAGNOSTIC] Aucune paire quasi-colineaire non fusionnee detectee.")
+
+
+def step6b_macrofusion(
+    segs: list[DetectedSegment],
+    dmap_ref: DensityMapResult,
+    cfg: ScanConfig,
+    output_dir: Path,
+    bbox: tuple[float, float, float, float] | None = None,
+) -> list[DetectedSegment]:
+    """Macro-fusion avec garde d'intersection, après régularisation angulaire.
+
+    Fusionne les fragments colinéaires séparés par un gap de 5-25 cm
+    en respectant les intersections perpendiculaires (T, L, croix).
+
+    Returns:
+        Segments après macro-fusion.
+    """
+    cfg_mf = cfg._data.get("macro_fusion", {})
+    if not cfg_mf.get("enabled", True):
+        return segs
+
+    print("\n[Etape 6b] Macro-fusion post-regularisation...")
+    t0 = time.monotonic()
+
+    angle_tol = float(cfg_mf.get("angle_tolerance_deg", 3.0))
+    perp_dist  = float(cfg_mf.get("perpendicular_dist", 0.020))
+    max_gap    = float(cfg_mf.get("max_gap", 0.25))
+
+    fused = fuse_with_intersection_guard(segs, angle_tol, perp_dist, max_gap)
+    n_fused = len(segs) - len(fused)
+    print(f"  Avant  : {len(segs)}")
+    print(f"  Apres  : {len(fused)}  (-{n_fused} fusions)")
+    print(f"  Params : angle={angle_tol}deg  perp={perp_dist*100:.1f}cm  gap={max_gap*100:.0f}cm")
+
+    # Diagnostic : afficher les paires quasi-colinéaires non fusionnées
+    _diagnose_unfused_pairs(segs, angle_tol, perp_dist, max_gap)
+
+    plot_segments_on_density(
+        dmap_ref, fused,
+        f"06b — Macro-fusion  |  {len(segs)} -> {len(fused)} segments",
+        output_dir / "06b_macrofusion.png",
+        colors="#FFAA00",
+        bbox=bbox,
+    )
+    print(f"  Temps : {time.monotonic()-t0:.1f} s")
+    return fused
+
+
+# ---------------------------------------------------------------------------
 # Étape 7 — Face pairing
 # ---------------------------------------------------------------------------
 
@@ -987,6 +1155,11 @@ def step7_pairing(
         min_segment_length=cfg_wp.min_segment_length,
         corridor_intersection_threshold=cfg_wp.corridor_intersection_threshold,
     )
+    print(f"  [CONFIG] angle={pairing_config.angle_tolerance_deg}deg "
+          f"dist={pairing_config.min_distance*100:.0f}-{pairing_config.max_distance*100:.0f}cm "
+          f"overlap_abs={pairing_config.min_overlap_abs*100:.0f}cm "
+          f"overlap_ratio={pairing_config.min_overlap_ratio:.2f} "
+          f"min_len={pairing_config.min_segment_length*100:.0f}cm")
     face_result = pair_wall_faces(pairing_segs, pairing_config)
     face_pairs = face_result.paired_faces
     unpaired = face_result.unpaired_segments
@@ -1025,6 +1198,77 @@ def step7_pairing(
 # ---------------------------------------------------------------------------
 # Étapes 8 & 9 — Snap + Close corners (avec marqueurs)
 # ---------------------------------------------------------------------------
+
+
+def _build_pair_indices(
+    snapped: list[DetectedSegment],
+    face_pairs: list,
+) -> list[tuple[int, int]]:
+    """Reconstruit les indices de paires dans ``snapped`` par correspondance géométrique.
+
+    Pour chaque FacePair, trouve les deux segments de ``snapped`` dont le centre
+    est le plus proche du centre de face_a et face_b. Tolérance : 5 cm.
+    """
+    _TOL = 0.05
+    centres = np.array([[(s.x1 + s.x2) / 2, (s.y1 + s.y2) / 2] for s in snapped])
+    result: list[tuple[int, int]] = []
+    for fp in face_pairs:
+        ca = np.array([(fp.face_a.x1 + fp.face_a.x2) / 2, (fp.face_a.y1 + fp.face_a.y2) / 2])
+        cb = np.array([(fp.face_b.x1 + fp.face_b.x2) / 2, (fp.face_b.y1 + fp.face_b.y2) / 2])
+        dists_a = np.hypot(centres[:, 0] - ca[0], centres[:, 1] - ca[1])
+        dists_b = np.hypot(centres[:, 0] - cb[0], centres[:, 1] - cb[1])
+        ia = int(np.argmin(dists_a))
+        ib = int(np.argmin(dists_b))
+        if dists_a[ia] < _TOL and dists_b[ib] < _TOL and ia != ib:
+            result.append((ia, ib))
+    return result
+
+
+def _filter_segments_by_main_cluster(
+    segments: list[DetectedSegment],
+) -> list[DetectedSegment]:
+    """Supprime les segments isolés hors du bâtiment principal.
+
+    Calcule le centroïde de chaque segment, puis identifie le cluster dense
+    (bâtiment principal) par percentile 10-90% sur X et Y. Les segments dont
+    les deux extrémités sont hors de cette zone élargie sont supprimés.
+
+    Args:
+        segments: Segments après coins fermés.
+        min_cluster_ratio: Marge d'extension au-delà du percentile (ratio).
+
+    Returns:
+        Segments filtrés.
+    """
+    if len(segments) < 4:
+        return segments
+
+    xs = np.array([s.x1 for s in segments] + [s.x2 for s in segments])
+    ys = np.array([s.y1 for s in segments] + [s.y2 for s in segments])
+
+    x_lo = float(np.percentile(xs, 10))
+    x_hi = float(np.percentile(xs, 90))
+    y_lo = float(np.percentile(ys, 10))
+    y_hi = float(np.percentile(ys, 90))
+
+    # Marge = 20% de l'étendue pour inclure les murs périphériques
+    dx = (x_hi - x_lo) * 0.20
+    dy = (y_hi - y_lo) * 0.20
+    x_lo -= dx; x_hi += dx
+    y_lo -= dy; y_hi += dy
+
+    def _inside(x: float, y: float) -> bool:
+        return x_lo <= x <= x_hi and y_lo <= y <= y_hi
+
+    filtered = [
+        s for s in segments
+        if _inside(s.x1, s.y1) or _inside(s.x2, s.y2)
+    ]
+    n_removed = len(segments) - len(filtered)
+    if n_removed:
+        print(f"  Filtre spatial : {n_removed} segment(s) hors bâtiment supprimé(s)")
+    return filtered
+
 
 def step8_snap(
     segs: list[DetectedSegment],
@@ -1085,15 +1329,16 @@ def step9_corners(
     segs: list[DetectedSegment],
     dmap_ref: DensityMapResult,
     output_dir: Path,
-    max_extension: float = 0.08,
+    max_extension: float = 0.15,
     bbox: tuple[float, float, float, float] | None = None,
+    face_pair_indices: list[tuple[int, int]] | None = None,
 ) -> tuple[list[DetectedSegment], list[tuple[float, float]]]:
     """Fermeture de coins.
 
     Returns:
         ``(closed_segs, corner_points_metric)``
     """
-    print("\n[Étape 9] Fermeture de coins (max=8 cm)...")
+    print(f"\n[Étape 9] Fermeture de coins (max={int(max_extension*100)} cm)...")
     t0 = time.monotonic()
 
     before_set = {
@@ -1101,6 +1346,7 @@ def step9_corners(
         for s in segs
     }
     closed = close_corners(segs, max_extension=max_extension)
+    closed = snap_t_junctions(closed, max_extension=max_extension, face_pairs=face_pair_indices)
 
     # Nouveaux points d'extrémité → coins fermés
     corner_pts: list[tuple[float, float]] = []
@@ -1117,7 +1363,7 @@ def step9_corners(
             corner_pts_dedup.append(pt)
 
     print(f"  Segments avant/après : {len(segs)} / {len(closed)}")
-    print(f"  Coins fermés         : {len(corner_pts_dedup)}")
+    print(f"  Coins fermés (L+T)   : {len(corner_pts_dedup)}")
 
     plot_segments_on_density(
         dmap_ref, closed,
@@ -1354,10 +1600,13 @@ def _plot_final_with_openings(
 
     n_doors = sum(1 for o in openings if o.type == "door")
     n_windows = sum(1 for o in openings if o.type == "window")
+    n_porteurs = sum(1 for c in colors if c == "white")
+    n_cloisons = sum(1 for c in colors if c == "#00FF88")
+    n_simple = sum(1 for c in colors if c == "#00FFFF")
     legend_handles = [
-        mpatches.Patch(color="white", label=f"MURS_PORTEURS ({sum(1 for fp in face_pairs if fp.thickness > 0.12)*2})"),
-        mpatches.Patch(color="#00FF88", label=f"CLOISONS ({sum(1 for fp in face_pairs if fp.thickness <= 0.12)*2})"),
-        mpatches.Patch(color="#00FFFF", label="MURS_SIMPLE"),
+        mpatches.Patch(color="white", label=f"MURS_PORTEURS ({n_porteurs})"),
+        mpatches.Patch(color="#00FF88", label=f"CLOISONS ({n_cloisons})"),
+        mpatches.Patch(color="#00FFFF", label=f"MURS_SIMPLE ({n_simple})"),
         mpatches.Patch(color="red", label=f"PORTES ({n_doors})"),
         mpatches.Patch(color="deepskyblue", label=f"FENETRES ({n_windows})"),
     ]
@@ -1404,29 +1653,71 @@ def step10_final(
     export_dxf_faces(segs_for_export, face_pairs, output_dxf, openings=openings)
 
     # Couleurs par calque DXF : matching par coordonnées (tolérance 10cm)
-    # car les segments coupés n'ont plus le même id() que les faces des paires
+    # Les segments coupés ont des extrémités intermédiaires : on teste le midpoint
+    # du segment coupé par rapport à la ligne de chaque face originale.
     _PARTITION_THRESHOLD = 0.12
-    _TOL = 0.10
+    _PERP_TOL = 0.08   # distance perp max au support de la face (m)
+    _LONG_TOL = 0.10   # dépassement longitudinal max au-delà des extrémités (m)
+
+    def _point_to_line_dist(px: float, py: float,
+                            ax: float, ay: float,
+                            bx: float, by: float) -> tuple[float, float]:
+        """(distance_perp, position_longitudinale_normalisée) du point P sur AB."""
+        dx, dy = bx - ax, by - ay
+        seg_len = float(np.hypot(dx, dy))
+        if seg_len < 1e-9:
+            return float(np.hypot(px - ax, py - ay)), 0.0
+        ux, uy = dx / seg_len, dy / seg_len
+        t = (px - ax) * ux + (py - ay) * uy
+        foot_x = ax + t * ux
+        foot_y = ay + t * uy
+        perp = float(np.hypot(px - foot_x, py - foot_y))
+        return perp, t / seg_len
 
     def _find_thickness(seg) -> float | None:
-        """Cherche l'épaisseur du segment dans les paires par coordonnées."""
+        """Cherche l'épaisseur de la paire dont ce segment est un morceau.
+
+        Teste si le midpoint du segment coupé se trouve sur la ligne d'une face
+        originale (distance perpendiculaire < _PERP_TOL et position longitudinale
+        dans [-_LONG_TOL, 1+_LONG_TOL]).
+        """
+        mx = (seg.x1 + seg.x2) / 2
+        my = (seg.y1 + seg.y2) / 2
         for fp in face_pairs:
             for face in (fp.face_a, fp.face_b):
-                d_fwd = abs(seg.x1 - face.x1) + abs(seg.y1 - face.y1)
-                d_rev = abs(seg.x1 - face.x2) + abs(seg.y1 - face.y2)
-                if min(d_fwd, d_rev) < _TOL:
+                fl = float(np.hypot(face.x2 - face.x1, face.y2 - face.y1))
+                if fl < 1e-9:
+                    continue
+                tol_long = _LONG_TOL / fl
+                perp, t_norm = _point_to_line_dist(
+                    mx, my, face.x1, face.y1, face.x2, face.y2
+                )
+                if perp < _PERP_TOL and -tol_long <= t_norm <= 1.0 + tol_long:
                     return fp.thickness
         return None
 
     colors_final = []
+    # Seuils de longueur pour la classification des non-pairés
+    _LONG_SEG_THRESHOLD = 1.0   # > 1m → mur porteur probable (1 seule face visible)
+    _MEDIUM_SEG_THRESHOLD = 0.3 # 0.3-1m → cloison probable
+
     for seg in segs_for_export:
         t = _find_thickness(seg)
-        if t is None:
-            colors_final.append("#00FFFF")
-        elif t > _PARTITION_THRESHOLD:
-            colors_final.append("white")
+        if t is not None:
+            # Segment pairé : blanc (porteur) ou vert (cloison) selon épaisseur
+            if t > _PARTITION_THRESHOLD:
+                colors_final.append("white")
+            else:
+                colors_final.append("#00FF88")
         else:
-            colors_final.append("#00FF88")
+            # Segment non pairé : classé par longueur
+            seg_len = float(np.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1))
+            if seg_len >= _LONG_SEG_THRESHOLD:
+                colors_final.append("white")       # grand mur → porteur présumé
+            elif seg_len >= _MEDIUM_SEG_THRESHOLD:
+                colors_final.append("#00FF88")     # segment moyen → cloison
+            else:
+                colors_final.append("#00FFFF")     # court → incertain
 
     # Image finale : murs coupés + texte dans les gaps
     _plot_final_with_openings(
@@ -1542,7 +1833,7 @@ def _write_recap_txt(output_path: Path, stats: dict) -> None:
         "CALQUES DXF",
         f"  MURS_PORTEURS           : {stats.get('n_porteurs', 0):>6} segments",
         f"  CLOISONS                : {stats.get('n_cloisons', 0):>6} segments",
-        f"  MURS_SIMPLE             : {stats.get('n_unpaired', 0):>6} segments",
+        f"  MURS_SIMPLE             : {stats.get('n_simple', stats.get('n_unpaired', 0)):>6} segments",
         f"  PORTES                  : {stats.get('n_doors', 0):>6} ouvertures",
         f"  FENETRES                : {stats.get('n_windows', 0):>6} ouvertures",
         "",
@@ -1700,11 +1991,22 @@ def run_debug_pipeline(
         dominant_angles = []
 
     # ------------------------------------------------------------------
+    # Étape 6b — Macro-fusion post-régularisation
+    # ------------------------------------------------------------------
+    try:
+        macro_fused = step6b_macrofusion(regularized, dmap_ref, cfg, output_dir, bbox=bbox)
+        stats["seg_steps"].append(("Macro-fusion", len(macro_fused)))
+    except Exception as exc:
+        print(f"  [ERREUR etape 6b] {exc}")
+        import traceback; traceback.print_exc()
+        macro_fused = regularized
+
+    # ------------------------------------------------------------------
     # Étape 7 — Face pairing
     # ------------------------------------------------------------------
     try:
-        pairing_segs, face_pairs, unpaired_segs = step7_pairing(
-            regularized, dmap_ref, cfg, output_dir, bbox=bbox
+        _, face_pairs, unpaired_segs = step7_pairing(
+            macro_fused, dmap_ref, cfg, output_dir, bbox=bbox
         )
         stats["seg_steps"].append(("Face pairing", len(regularized)))
         thicknesses = [fp.thickness for fp in face_pairs]
@@ -1728,22 +2030,72 @@ def run_debug_pipeline(
     # Étapes 8 & 9 — Snap + Corners (sur les DetectedSegment)
     # ------------------------------------------------------------------
     try:
-        snapped, snap_pts = step8_snap(regularized, dmap_ref, output_dir, bbox=bbox)
+        snapped, snap_pts = step8_snap(macro_fused, dmap_ref, output_dir, bbox=bbox)
         stats["seg_steps"].append((f"Snap ({len(snap_pts)} pts)", len(snapped)))
-        closed, corner_pts = step9_corners(snapped, dmap_ref, output_dir, bbox=bbox)
+        # Reconstruire les indices de paires sur les segments snappés par correspondance
+        # géométrique : pour chaque face de FacePair, trouver le segment snappé le plus proche.
+        pair_indices = _build_pair_indices(snapped, face_pairs) if face_pairs else []
+        closed, corner_pts = step9_corners(
+            snapped, dmap_ref, output_dir, bbox=bbox, face_pair_indices=pair_indices,
+        )
         stats["seg_steps"].append((f"Corners ({len(corner_pts)} coins)", len(closed)))
         final_segs = closed
     except Exception as exc:
         print(f"  [ERREUR étapes 8-9] {exc}")
-        final_segs = regularized
+        final_segs = macro_fused
+
+    # ------------------------------------------------------------------
+    # Filtre spatial : supprimer les segments hors bâtiment principal
+    # ------------------------------------------------------------------
+    final_segs = _filter_segments_by_main_cluster(final_segs)
 
     # ------------------------------------------------------------------
     # Étape 9b — Détection des ouvertures
     # ------------------------------------------------------------------
+    # Pour la détection d'ouvertures :
+    #   - Segments pairés : analyse standard (portes + fenêtres)
+    #   - Segments non-pairés longs (≥ 2m) : analyse aussi mais avec critères plus
+    #     stricts (fenêtres seulement, min_opening_width plus grande) car un seul côté
+    #     visible = les gaps peuvent être des artefacts Hough entre fragments
+    _OP_TOL = 0.15
+    _UNPAIRED_MIN_LEN = 2.0   # longueur min pour analyser un segment non-pairé
+    if face_pairs:
+        pair_centres = np.array([
+            [(fp.face_a.x1 + fp.face_a.x2) / 2, (fp.face_a.y1 + fp.face_a.y2) / 2]
+            for fp in face_pairs
+        ] + [
+            [(fp.face_b.x1 + fp.face_b.x2) / 2, (fp.face_b.y1 + fp.face_b.y2) / 2]
+            for fp in face_pairs
+        ], dtype=np.float64)
+        seg_centres = np.array([
+            [(s.x1 + s.x2) / 2, (s.y1 + s.y2) / 2] for s in final_segs
+        ], dtype=np.float64)
+        # Pour chaque segment : distance min à tous les centroïdes de faces pairées
+        dists = np.min(
+            np.hypot(
+                seg_centres[:, 0:1] - pair_centres[:, 0],
+                seg_centres[:, 1:2] - pair_centres[:, 1],
+            ),
+            axis=1,
+        )
+        paired_segs = [s for s, d in zip(final_segs, dists) if d < _OP_TOL]
+        # Ajouter les non-pairés longs (murs extérieurs avec fenêtres potentielles)
+        unpaired_long = [
+            s for s, d in zip(final_segs, dists)
+            if d >= _OP_TOL and float(np.hypot(s.x2 - s.x1, s.y2 - s.y1)) >= _UNPAIRED_MIN_LEN
+        ]
+        segs_for_openings = paired_segs + unpaired_long
+        if not segs_for_openings:
+            segs_for_openings = final_segs  # fallback si pairing vide
+        print(f"\n  Segments pour ouvertures : {len(segs_for_openings)}/{len(final_segs)}"
+              f" ({len(paired_segs)} pairés + {len(unpaired_long)} non-pairés longs)")
+    else:
+        segs_for_openings = final_segs
+
     openings: list[Opening] = []
     try:
         openings = step9b_openings(
-            final_segs, density_maps, dmap_ref, output_dir, cfg,
+            segs_for_openings, density_maps, dmap_ref, output_dir, cfg,
             slices_xy=slices_xy, bbox=bbox,
         )
         n_doors = sum(1 for o in openings if o.type == "door")
@@ -1755,19 +2107,25 @@ def run_debug_pipeline(
     # ------------------------------------------------------------------
     # Étape 9c — Découpe des murs aux ouvertures
     # ------------------------------------------------------------------
+    # Les wall_segment_idx dans openings pointent dans segs_for_openings.
+    # On coupe segs_for_openings, puis on réintègre les segments non pairés.
     segs_for_export = final_segs
     try:
         from scan2plan.detection.openings import cut_walls_at_openings, create_jamb_segments
         if openings:
             print("\n[Etape 9c] Decoupe des murs aux ouvertures...")
-            segs_for_export = cut_walls_at_openings(
-                final_segs, openings, face_pairs, min_piece_length=0.05
+            cut_paired = cut_walls_at_openings(
+                segs_for_openings, openings, face_pairs, min_piece_length=0.05
             )
+            # Segments non pairés (hors segs_for_openings) : on les garde intacts
+            paired_ids = {id(s) for s in segs_for_openings}
+            unpaired_in_final = [s for s in final_segs if id(s) not in paired_ids]
+            segs_for_export = cut_paired + unpaired_in_final
             n_cut = len(segs_for_export) - len(final_segs)
             print(f"  Segments avant : {len(final_segs)}")
             print(f"  Segments apres : {len(segs_for_export)}  (+{n_cut} morceaux)")
 
-            jamb_segs = create_jamb_segments(openings, final_segs, face_pairs)
+            jamb_segs = create_jamb_segments(openings, segs_for_openings, face_pairs)
             print(f"  Jambages crees : {len(jamb_segs)}")
             segs_for_export = segs_for_export + jamb_segs
     except Exception as exc:
@@ -1787,6 +2145,52 @@ def run_debug_pipeline(
     # ------------------------------------------------------------------
     # Étape 11 — Récapitulatif
     # ------------------------------------------------------------------
+    # Recalculer les stats DXF avec la classification réelle (longueur pour non-pairés)
+    import math as _math
+    _LONG_T = 1.0
+    _MED_T = 0.3
+    _THICK_T = 0.12
+    _n_porteurs = 0
+    _n_cloisons = 0
+    _n_simple = 0
+    # Fonctions identiques à _find_thickness mais sans closure
+    _pair_lines = [(fp.face_a, fp.face_b, fp.thickness) for fp in face_pairs]
+    for _seg in segs_for_export:
+        _mx = (_seg.x1 + _seg.x2) / 2
+        _my = (_seg.y1 + _seg.y2) / 2
+        _t_found = None
+        for _fa, _fb, _ft in _pair_lines:
+            for _face in (_fa, _fb):
+                _fl = _math.hypot(_face.x2 - _face.x1, _face.y2 - _face.y1)
+                if _fl < 1e-9:
+                    continue
+                _dx, _dy = _face.x2 - _face.x1, _face.y2 - _face.y1
+                _ux, _uy = _dx / _fl, _dy / _fl
+                _tt = (_mx - _face.x1) * _ux + (_my - _face.y1) * _uy
+                _fx = _face.x1 + _tt * _ux
+                _fy = _face.y1 + _tt * _uy
+                _perp = _math.hypot(_mx - _fx, _my - _fy)
+                if _perp < 0.08 and -0.1 / _fl <= _tt / _fl <= 1.0 + 0.1 / _fl:
+                    _t_found = _ft
+                    break
+            if _t_found is not None:
+                break
+        if _t_found is not None:
+            if _t_found > _THICK_T:
+                _n_porteurs += 1
+            else:
+                _n_cloisons += 1
+        else:
+            _sl = _math.hypot(_seg.x2 - _seg.x1, _seg.y2 - _seg.y1)
+            if _sl >= _LONG_T:
+                _n_porteurs += 1
+            elif _sl >= _MED_T:
+                _n_cloisons += 1
+            else:
+                _n_simple += 1
+    stats.update({"n_porteurs": _n_porteurs, "n_cloisons": _n_cloisons,
+                  "n_simple": _n_simple, "n_unpaired": _n_simple})
+
     stats["elapsed"] = time.monotonic() - t_total
 
     _recap_images = [
@@ -1796,6 +2200,7 @@ def run_debug_pipeline(
         output_dir / "04_micro_fusion.png",
         output_dir / "05_cleanup.png",
         output_dir / "06_regularization.png",
+        output_dir / "06b_macrofusion.png",
         output_dir / "07_pairing.png",
         output_dir / "08_snap.png",
         output_dir / "09b_openings.png",

@@ -5,7 +5,7 @@ en étendant trop agressivement. Philosophie : toucher le moins possible.
 
 Deux opérations seulement :
 1. Snap des extrémités proches (< 3 cm) → corrige le bruit de quantification Hough.
-2. Fermeture de coins (< 8 cm, angle > 60°) → referme les coins de pièces ouverts.
+2. Fermeture de coins (< 15 cm, angle > 60°) → referme les coins de pièces ouverts.
 
 Aucune de ces deux opérations ne peut franchir une embrasure de porte (> 50 cm).
 """
@@ -127,7 +127,7 @@ def snap_endpoints(
 
 def close_corners(
     segments: list[Segment],
-    max_extension: float = 0.08,
+    max_extension: float = 0.15,
     min_angle_deg: float = 60.0,
 ) -> list[Segment]:
     """Étend les segments quasi-perpendiculaires proches jusqu'à leur intersection.
@@ -140,8 +140,8 @@ def close_corners(
     5. Vérifier que la distance extrémité→P < max_extension pour les deux.
     6. Étendre Si et Sj jusqu'à P.
 
-    Le seuil de 8 cm garantit qu'aucune embrasure de porte (> 50 cm) ne sera
-    franchie. Les coins de pièces ont typiquement des gaps de 3–8 cm après Hough.
+    Le seuil de 15 cm est suffisant pour fermer les coins restants après macro-fusion,
+    tout en restant très en dessous de la largeur minimale d'une embrasure (50 cm).
 
     Args:
         segments: Segments après snap_endpoints.
@@ -155,7 +155,7 @@ def close_corners(
     Example:
         >>> s1 = DetectedSegment(0, 0, 1, 0, "high", 0.9)    # horizontal
         >>> s2 = DetectedSegment(1.05, 0.05, 1.05, 1, "high", 0.9)  # vertical, gap 5cm
-        >>> result = close_corners([s1, s2], max_extension=0.08)
+        >>> result = close_corners([s1, s2], max_extension=0.15)
         >>> abs(result[0].x2 - result[1].x1) < 0.001
         True
     """
@@ -194,6 +194,18 @@ def close_corners(
                 continue
             if not _is_prolongation(pts[j], ej, p):
                 continue
+
+            # Rejeter les cas en T : P doit être proche d'une extrémité des deux segments.
+            # Si P est loin des deux extrémités de Sj (i.e. tombe à l'intérieur de Sj),
+            # c'est une jonction T — géré par snap_t_junctions, pas close_corners.
+            dist_j_p1 = float(np.hypot(p[0] - pts[j][0], p[1] - pts[j][1]))
+            dist_j_p2 = float(np.hypot(p[0] - pts[j][2], p[1] - pts[j][3]))
+            dist_i_p1 = float(np.hypot(p[0] - pts[i][0], p[1] - pts[i][1]))
+            dist_i_p2 = float(np.hypot(p[0] - pts[i][2], p[1] - pts[i][3]))
+            if min(dist_j_p1, dist_j_p2) > max_extension:
+                continue  # P est à l'intérieur de Sj → T-junction, pas L-corner
+            if min(dist_i_p1, dist_i_p2) > max_extension:
+                continue  # P est à l'intérieur de Si → T-junction, pas L-corner
 
             # Étendre les extrémités vers P
             if ei == 0:
@@ -234,25 +246,205 @@ def close_corners(
     return result
 
 
+def snap_t_junctions(
+    segments: list[Segment],
+    max_extension: float = 0.15,
+    min_angle_deg: float = 60.0,
+    face_pairs: list[tuple[int, int]] | None = None,
+) -> list[Segment]:
+    """Prolonge les extrémités libres vers la droite porteuse d'un segment perpendiculaire.
+
+    Gère les intersections en T : quand l'extrémité de Si est proche de
+    l'intérieur de Sj (pas de son extrémité), Si est prolongé jusqu'à la
+    droite porteuse de Sj. Sj n'est pas modifié.
+
+    Gestion des doubles faces : si ``face_pairs`` est fourni, quand la face A1
+    est prolongée d'un delta longitudinal, sa jumelle A2 reçoit le même delta.
+    Cela évite que les deux faces d'un même mur arrivent à des positions
+    différentes sur le mur cible, produisant des artefacts en croix.
+
+    Complémentaire de ``close_corners`` qui ne gère que les coins en L.
+
+    Args:
+        segments: Segments après ``close_corners``.
+        max_extension: Distance maximale de prolongation (m).
+        min_angle_deg: Angle minimal entre Si et Sj pour être considérés
+            quasi-perpendiculaires (degrés).
+        face_pairs: Liste de paires ``(idx_a, idx_b)`` — indices dans
+            ``segments`` des faces jumelles d'un même mur physique.
+
+    Returns:
+        Segments avec les intersections T résolues.
+    """
+    if not segments:
+        return []
+
+    min_angle_rad = float(np.deg2rad(min_angle_deg))
+    pts: list[list[float]] = [[s.x1, s.y1, s.x2, s.y2] for s in segments]
+    n = len(segments)
+    twin = _build_twin_table(n, face_pairs)
+    n_snapped = 0
+
+    for i in range(n):
+        for ei in range(2):
+            foot = _find_t_foot(pts, i, ei, twin, min_angle_rad, max_extension, n)
+            if foot is None:
+                continue
+            foot_x, foot_y, delta_long, iux, iuy = foot
+            _apply_endpoint(pts, i, ei, foot_x, foot_y)
+            n_snapped += 1
+            _propagate_to_twin(pts, twin, i, ei, delta_long, iux, iuy, max_extension)
+
+    result: list[Segment] = []
+    for i, seg in enumerate(segments):
+        x1, y1, x2, y2 = pts[i]
+        length = float(np.hypot(x2 - x1, y2 - y1))
+        if length < _MIN_SEGMENT_LENGTH:
+            continue
+        result.append(DetectedSegment(
+            x1=float(x1), y1=float(y1),
+            x2=float(x2), y2=float(y2),
+            source_slice=seg.source_slice,
+            confidence=seg.confidence,
+        ))
+
+    logger.info(
+        "snap_t_junctions (max=%.3fm) : %d extrémités raccordées en T.",
+        max_extension, n_snapped,
+    )
+    return result
+
+
+def _build_twin_table(n: int, face_pairs: list[tuple[int, int]] | None) -> list[int]:
+    """Construit la table de jumelles : twin[i] = index du jumeau de i, ou -1."""
+    twin = [-1] * n
+    if face_pairs:
+        for ia, ib in face_pairs:
+            if 0 <= ia < n and 0 <= ib < n:
+                twin[ia] = ib
+                twin[ib] = ia
+    return twin
+
+
+def _find_t_foot(
+    pts: list[list[float]],
+    i: int,
+    ei: int,
+    twin: list[int],
+    min_angle_rad: float,
+    max_extension: float,
+    n: int,
+) -> tuple[float, float, float, float, float] | None:
+    """Cherche le pied de perpendiculaire T valide pour l'extrémité ei de i.
+
+    Returns:
+        ``(foot_x, foot_y, delta_long, iux, iuy)`` ou ``None`` si pas de cible.
+    """
+    ex = pts[i][0] if ei == 0 else pts[i][2]
+    ey = pts[i][1] if ei == 0 else pts[i][3]
+
+    ix = pts[i][2] - pts[i][0]
+    iy = pts[i][3] - pts[i][1]
+    i_len = float(np.hypot(ix, iy))
+    iux, iuy = (ix / i_len, iy / i_len) if i_len > 1e-9 else (1.0, 0.0)
+
+    for j in range(n):
+        if j == i or twin[i] == j:
+            continue
+        if _angle_between(pts[i], pts[j]) < min_angle_rad:
+            continue
+        result = _foot_on_segment(pts[j], ex, ey, max_extension)
+        if result is None:
+            continue
+        foot_x, foot_y = result
+        if not _is_prolongation(pts[i], ei, (foot_x, foot_y)):
+            continue
+        delta_long = (foot_x - ex) * iux + (foot_y - ey) * iuy
+        return foot_x, foot_y, delta_long, iux, iuy
+
+    return None
+
+
+def _foot_on_segment(
+    seg: list[float],
+    ex: float,
+    ey: float,
+    max_extension: float,
+) -> tuple[float, float] | None:
+    """Calcule le pied de perpendiculaire de (ex, ey) sur seg, s'il est valide.
+
+    Returns:
+        ``(foot_x, foot_y)`` ou ``None`` si hors bornes ou hors portée.
+    """
+    dx, dy = seg[2] - seg[0], seg[3] - seg[1]
+    seg_len = float(np.hypot(dx, dy))
+    if seg_len < _MIN_SEGMENT_LENGTH:
+        return None
+    ux, uy = dx / seg_len, dy / seg_len
+    t = (ex - seg[0]) * ux + (ey - seg[1]) * uy
+    if not (-0.02 <= t <= seg_len + 0.02):
+        return None
+    foot_x = seg[0] + t * ux
+    foot_y = seg[1] + t * uy
+    dist = float(np.hypot(foot_x - ex, foot_y - ey))
+    if dist < 1e-4 or dist > max_extension:
+        return None
+    return foot_x, foot_y
+
+
+def _apply_endpoint(pts: list[list[float]], i: int, ei: int, x: float, y: float) -> None:
+    """Déplace l'extrémité ei du segment i vers (x, y)."""
+    if ei == 0:
+        pts[i][0], pts[i][1] = x, y
+    else:
+        pts[i][2], pts[i][3] = x, y
+
+
+def _propagate_to_twin(
+    pts: list[list[float]],
+    twin: list[int],
+    i: int,
+    ei: int,
+    delta_long: float,
+    iux: float,
+    iuy: float,
+    max_extension: float,
+) -> None:
+    """Propage le delta longitudinal de i à sa face jumelle."""
+    k = twin[i]
+    if k < 0 or abs(delta_long) < 1e-4:
+        return
+    kex = pts[k][0] if ei == 0 else pts[k][2]
+    key = pts[k][1] if ei == 0 else pts[k][3]
+    kx, ky = pts[k][2] - pts[k][0], pts[k][3] - pts[k][1]
+    k_len = float(np.hypot(kx, ky))
+    if k_len < 1e-9:
+        return
+    kux, kuy = kx / k_len, ky / k_len
+    sign = 1.0 if (iux * kux + iuy * kuy) >= 0 else -1.0
+    new_kex = kex + sign * delta_long * kux
+    new_key = key + sign * delta_long * kuy
+    if float(np.hypot(new_kex - kex, new_key - key)) <= max_extension:
+        _apply_endpoint(pts, k, ei, new_kex, new_key)
+
+
 def apply_light_topology(
     segments: list[Segment],
     snap_tolerance: float = 0.03,
-    corner_max_extension: float = 0.08,
+    corner_max_extension: float = 0.15,
     corner_min_angle_deg: float = 60.0,
 ) -> list[Segment]:
-    """Applique le snap puis la fermeture de coins.
+    """Applique snap, fermeture de coins et raccordement des T-junctions.
 
     Remplace ``_resolve_intersections(distance=0.50)`` qui détruisait des
     segments en étendant trop agressivement (89 → 37 segments).
 
-    Philosophie : toucher le moins possible. Corriger le bruit de Hough (snap
-    3 cm), fermer les coins évidents (8 cm, > 60°). Ne jamais franchir une
-    embrasure architecturale.
+    Ordre : snap_endpoints → close_corners (L) → snap_t_junctions (T).
 
     Args:
         segments: Segments après snap angulaire + pairing.
         snap_tolerance: Seuil de fusion des extrémités proches (m).
-        corner_max_extension: Extension maximale par coin (m).
+        corner_max_extension: Extension maximale par coin/T (m).
         corner_min_angle_deg: Angle minimal pour fermer un coin (degrés).
 
     Returns:
@@ -260,11 +452,12 @@ def apply_light_topology(
     """
     snapped = snap_endpoints(segments, snap_tolerance)
     closed = close_corners(snapped, corner_max_extension, corner_min_angle_deg)
+    t_joined = snap_t_junctions(closed, corner_max_extension, corner_min_angle_deg)
     logger.info(
         "apply_light_topology : %d → %d segments (snap=%.3fm, coin=%.3fm).",
-        len(segments), len(closed), snap_tolerance, corner_max_extension,
+        len(segments), len(t_joined), snap_tolerance, corner_max_extension,
     )
-    return closed
+    return t_joined
 
 
 # ---------------------------------------------------------------------------

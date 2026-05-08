@@ -254,19 +254,28 @@ def _add_thickness_text(msp: object, pair: _FacePair) -> None:
 
 
 def _export_unpaired_wall(msp: object, segment: _Segment) -> None:
-    """Exporte un segment non pairé comme LINE simple sur MURS_SIMPLE.
+    """Exporte un segment non pairé en choisissant le calque selon sa longueur.
 
-    Ces murs sont vus d'un seul côté : murs extérieurs, mitoyens, ou zones
-    occultées par du mobilier. Le technicien ajoutera la deuxième face.
+    - ≥ 1 m → MURS_PORTEURS (grand mur extérieur ou porteur vu d'un seul côté)
+    - 0.3–1 m → CLOISONS (cloison courte partiellement visible)
+    - < 0.3 m → MURS_SIMPLE (segment court incertain)
 
     Args:
         msp: Model space ezdxf.
         segment: Segment non pairé.
     """
+    import math
+    length = math.hypot(segment.x2 - segment.x1, segment.y2 - segment.y1)
+    if length >= 1.0:
+        layer = "MURS_PORTEURS"
+    elif length >= 0.3:
+        layer = "CLOISONS"
+    else:
+        layer = "MURS_SIMPLE"
     msp.add_line(  # type: ignore[attr-defined]
         (segment.x1, segment.y1),
         (segment.x2, segment.y2),
-        dxfattribs={"layer": "MURS_SIMPLE"},
+        dxfattribs={"layer": layer},
     )
 
 
