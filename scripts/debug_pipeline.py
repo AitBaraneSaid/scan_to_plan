@@ -454,7 +454,7 @@ def step0_preprocessing(
         # Downsampling
         cfg_pre = cfg.preprocessing
         points = voxel_downsample(points_raw, cfg_pre.voxel_size)
-        print(f"  Apres downsampling    : {len(points):>12,}  (voxel={cfg_pre.voxel_size*100:.0f}mm)")
+        print(f"  Apres downsampling    : {len(points):>12,}  (voxel={cfg_pre.voxel_size*1000:.0f}mm)")
 
         # SOR
         points = remove_statistical_outliers(points, cfg_pre.sor_k_neighbors, cfg_pre.sor_std_ratio)
@@ -502,7 +502,7 @@ def step0_preprocessing(
     print(f"    Points  : {len(points_floor):,} / {len(points):,}")
 
     # --- Hauteurs de slice ---
-    slice_heights = compute_slice_heights(selected)
+    slice_heights = compute_slice_heights(selected, cfg.slicing.heights)
     print(f"    Slices :")
     for name, z_abs in slice_heights.items():
         z_rel = z_abs - z_floor
@@ -601,7 +601,7 @@ def step1_slicing(
     print("\n[Etape 1] Slices et density maps...")
     t0 = time.monotonic()
 
-    slice_heights = compute_slice_heights(selected_floor)
+    slice_heights = compute_slice_heights(selected_floor, cfg.slicing.heights)
     slices_xy = extract_multi_slices_absolute(
         points, slice_heights, thickness=cfg.slicing.thickness
     )
@@ -622,8 +622,12 @@ def step1_slicing(
                                        cfg_morph.close_iterations, cfg_morph.open_iterations)
         binary_maps[label] = binary
 
-    _plot_density_grid(density_maps, output_dir / "01_density_maps.png", "Density maps")
-    _plot_binary_grid(binary_maps, output_dir / "01_binary_maps.png", "Images binaires")
+    for label, dmap in density_maps.items():
+        _plot_density_single(dmap, label, output_dir / f"01_density_{label}.png")
+        print(f"    -> 01_density_{label}.png")
+    for label, bmap in binary_maps.items():
+        _plot_binary_single(bmap, label, output_dir / f"01_binary_{label}.png")
+        print(f"    -> 01_binary_{label}.png")
     print(f"  Temps : {time.monotonic()-t0:.1f} s")
     return slices_xy, density_maps, binary_maps
 
@@ -672,6 +676,39 @@ def _plot_binary_grid(
         ax.axis("off")
         ax.set_facecolor(_FACECOLOR)
     fig.suptitle(title, color="white", fontsize=14)
+    plt.tight_layout()
+    _save_fig(fig, output_path)
+
+
+def _plot_density_single(
+    dmap: DensityMapResult,
+    label: str,
+    output_path: Path,
+) -> None:
+    """Sauvegarde la density map d'une slice dans une image séparée."""
+    fig, ax = plt.subplots(figsize=(14, 14), facecolor=_FACECOLOR)
+    ax.set_facecolor(_FACECOLOR)
+    img = np.log1p(dmap.image.astype(float))
+    img = (img / img.max() * 255).astype(np.uint8) if img.max() > 0 else img
+    ax.imshow(img, cmap="hot", origin="upper")
+    ax.set_title(f"Density map — Slice {label}  ({dmap.height}×{dmap.width}px)",
+                 color="white", fontsize=13)
+    ax.axis("off")
+    plt.tight_layout()
+    _save_fig(fig, output_path)
+
+
+def _plot_binary_single(
+    bmap: np.ndarray,
+    label: str,
+    output_path: Path,
+) -> None:
+    """Sauvegarde l'image binaire d'une slice dans une image séparée."""
+    fig, ax = plt.subplots(figsize=(14, 14), facecolor=_FACECOLOR)
+    ax.set_facecolor(_FACECOLOR)
+    ax.imshow(bmap, cmap="gray", origin="upper")
+    ax.set_title(f"Binaire — Slice {label}", color="white", fontsize=13)
+    ax.axis("off")
     plt.tight_layout()
     _save_fig(fig, output_path)
 
@@ -821,6 +858,45 @@ def step4_microfusion(
     )
     print(f"  Temps : {time.monotonic()-t0:.1f} s")
     return fused
+
+
+# ---------------------------------------------------------------------------
+# Étape 4b — Extension RANSAC
+# ---------------------------------------------------------------------------
+
+def step4b_ransac_extension(
+    segs: list[DetectedSegment],
+    points_high_xy: np.ndarray,
+    dmap_ref: DensityMapResult,
+    output_dir: Path,
+    bbox: tuple[float, float, float, float] | None = None,
+) -> list[DetectedSegment]:
+    """Étend les segments par RANSAC sur les points bruts de la slice HIGH."""
+    from scan2plan.detection.ransac_extension import extend_segments_ransac
+
+    print("\n[Etape 4b] Extension RANSAC...")
+    t0 = time.monotonic()
+
+    extended = extend_segments_ransac(
+        segs,
+        points_high_xy,
+        corridor_width=0.15,
+        min_inliers=10,
+        ransac_iterations=50,
+        inlier_threshold=0.03,
+        min_extension=0.05,
+    )
+
+    plot_segments_on_density(
+        dmap_ref, extended,
+        f"04b — Extension RANSAC  |  {len(segs)} -> {len(extended)} segments",
+        output_dir / "04b_ransac.png",
+        colors="#FFAA00",
+        bbox=bbox,
+    )
+    print("    -> 04b_ransac.png")
+    print(f"  Temps : {time.monotonic()-t0:.1f} s")
+    return extended
 
 
 # ---------------------------------------------------------------------------
@@ -1133,7 +1209,7 @@ def step7_pairing(
     """Apparie les faces de murs sans calculer de médiane.
 
     Returns:
-        ``(pairing_segs, face_pairs, unpaired_segs)``
+        ``(all_wp_segs, face_pairs, unpaired_segs, pair_indices)``
     """
     print("\n[Étape 7] Face pairing...")
     t0 = time.monotonic()
@@ -1171,8 +1247,17 @@ def step7_pairing(
         print(f"  Épaisseur moyenne  : {np.mean(thicknesses)*100:.0f} cm")
     print(f"  Non pairés         : {len(unpaired)}")
 
-    all_wp_segs = [fp.face_a for fp in face_pairs] + \
-                  [fp.face_b for fp in face_pairs] + unpaired
+    # Ordre : face_a[0], face_b[0], face_a[1], face_b[1], ..., unpaired
+    # Cet ordre garantit que les indices de paires sont exacts sans approximation.
+    all_wp_segs = []
+    pair_indices: list[tuple[int, int]] = []
+    for fp in face_pairs:
+        ia = len(all_wp_segs)
+        all_wp_segs.append(fp.face_a)
+        ib = len(all_wp_segs)
+        all_wp_segs.append(fp.face_b)
+        pair_indices.append((ia, ib))
+    all_wp_segs += unpaired
 
     colors_pair = generate_pair_colors(all_wp_segs, face_pairs)
     plot_segments_on_density(
@@ -1192,36 +1277,12 @@ def step7_pairing(
         bbox=bbox,
     )
     print(f"  Temps : {time.monotonic()-t0:.1f} s")
-    return pairing_segs, face_pairs, unpaired
+    return all_wp_segs, face_pairs, unpaired, pair_indices
 
 
 # ---------------------------------------------------------------------------
 # Étapes 8 & 9 — Snap + Close corners (avec marqueurs)
 # ---------------------------------------------------------------------------
-
-
-def _build_pair_indices(
-    snapped: list[DetectedSegment],
-    face_pairs: list,
-) -> list[tuple[int, int]]:
-    """Reconstruit les indices de paires dans ``snapped`` par correspondance géométrique.
-
-    Pour chaque FacePair, trouve les deux segments de ``snapped`` dont le centre
-    est le plus proche du centre de face_a et face_b. Tolérance : 5 cm.
-    """
-    _TOL = 0.05
-    centres = np.array([[(s.x1 + s.x2) / 2, (s.y1 + s.y2) / 2] for s in snapped])
-    result: list[tuple[int, int]] = []
-    for fp in face_pairs:
-        ca = np.array([(fp.face_a.x1 + fp.face_a.x2) / 2, (fp.face_a.y1 + fp.face_a.y2) / 2])
-        cb = np.array([(fp.face_b.x1 + fp.face_b.x2) / 2, (fp.face_b.y1 + fp.face_b.y2) / 2])
-        dists_a = np.hypot(centres[:, 0] - ca[0], centres[:, 1] - ca[1])
-        dists_b = np.hypot(centres[:, 0] - cb[0], centres[:, 1] - cb[1])
-        ia = int(np.argmin(dists_a))
-        ib = int(np.argmin(dists_b))
-        if dists_a[ia] < _TOL and dists_b[ib] < _TOL and ia != ib:
-            result.append((ia, ib))
-    return result
 
 
 def _filter_segments_by_main_cluster(
@@ -1901,7 +1962,7 @@ def run_debug_pipeline(
             "z_ceiling": z_ceiling,
             "n_sor": len(points),
         })
-        slice_heights = compute_slice_heights(selected_floor)
+        slice_heights = compute_slice_heights(selected_floor, cfg.slicing.heights)
         for label, z_abs in slice_heights.items():
             stats["slice_heights"][label] = z_abs
     except Exception as exc:
@@ -2005,10 +2066,10 @@ def run_debug_pipeline(
     # Étape 7 — Face pairing
     # ------------------------------------------------------------------
     try:
-        _, face_pairs, unpaired_segs = step7_pairing(
+        pairing_segs, face_pairs, unpaired_segs, pair_indices = step7_pairing(
             macro_fused, dmap_ref, cfg, output_dir, bbox=bbox
         )
-        stats["seg_steps"].append(("Face pairing", len(regularized)))
+        stats["seg_steps"].append(("Face pairing", len(pairing_segs)))
         thicknesses = [fp.thickness for fp in face_pairs]
         stats.update({
             "n_pairs": len(face_pairs),
@@ -2020,21 +2081,21 @@ def run_debug_pipeline(
     except Exception as exc:
         print(f"  [ERREUR étape 7] {exc}")
         face_pairs = []
-        unpaired_segs = [
+        pair_indices = []
+        pairing_segs = [
             Segment(x1=s.x1, y1=s.y1, x2=s.x2, y2=s.y2,
                     label="wall", confidence=s.confidence, source_slice=s.source_slice)
             for s in regularized
         ]
+        unpaired_segs = pairing_segs
 
     # ------------------------------------------------------------------
-    # Étapes 8 & 9 — Snap + Corners (sur les DetectedSegment)
+    # Étapes 8 & 9 — Snap + Corners (sur les segments pairés)
     # ------------------------------------------------------------------
     try:
-        snapped, snap_pts = step8_snap(macro_fused, dmap_ref, output_dir, bbox=bbox)
+        # pair_indices est exact : construit dans step7_pairing sur all_wp_segs
+        snapped, snap_pts = step8_snap(pairing_segs, dmap_ref, output_dir, bbox=bbox)
         stats["seg_steps"].append((f"Snap ({len(snap_pts)} pts)", len(snapped)))
-        # Reconstruire les indices de paires sur les segments snappés par correspondance
-        # géométrique : pour chaque face de FacePair, trouver le segment snappé le plus proche.
-        pair_indices = _build_pair_indices(snapped, face_pairs) if face_pairs else []
         closed, corner_pts = step9_corners(
             snapped, dmap_ref, output_dir, bbox=bbox, face_pair_indices=pair_indices,
         )
@@ -2263,7 +2324,12 @@ if __name__ == "__main__":
         print(f"Erreur : fichier introuvable : {input_file}")
         sys.exit(1)
 
-    out_dir = args.output_dir or (input_file.parent / f"debug_{input_file.stem}")
+    if args.output_dir is not None:
+        out_dir = args.output_dir
+    else:
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_dir = Path("data") / f"debug_{ts}"
+
     run_debug_pipeline(
         input_file, out_dir,
         floor_index=args.floor,

@@ -355,19 +355,31 @@ def filter_points_by_floor(
     return filtered
 
 
-def compute_slice_heights(floor: FloorCeiling) -> dict[str, float]:
+def compute_slice_heights(
+    floor: FloorCeiling,
+    config_heights: list[float] | None = None,
+) -> dict[str, float]:
     """Calcule les hauteurs de slice en Z absolu pour un etage donne.
 
-    - high : 80% de la hauteur → au-dessus des portes (2.10 m) meme pour h=3.10 m
-    - mid  : 40% de la hauteur → coupe standard (~1.24 m pour h=3.10 m)
-    - low  : 20 cm au-dessus du sol
+    Si ``config_heights`` est fourni (3 valeurs relatives au sol en metres),
+    ces valeurs sont utilisees directement. Sinon, les hauteurs sont calculees
+    en pourcentage de la hauteur sous plafond (comportement historique).
 
     Args:
         floor: L'etage pour lequel calculer les hauteurs.
+        config_heights: Hauteurs relatives au sol [high, mid, low] en metres
+            issues de ``slicing.heights`` dans la config YAML. Si None, calcul
+            automatique.
 
     Returns:
         Dictionnaire ``{"high": z_abs, "mid": z_abs, "low": z_abs}``.
     """
+    labels = ["high", "mid", "low"]
+    if config_heights is not None and len(config_heights) >= 3:
+        return {
+            label: floor.floor_z + float(h)
+            for label, h in zip(labels, config_heights)
+        }
     return {
         "high": floor.floor_z + floor.height * 0.80,
         "mid":  floor.floor_z + floor.height * 0.40,

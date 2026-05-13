@@ -428,18 +428,117 @@ def _propagate_to_twin(
         _apply_endpoint(pts, k, ei, new_kex, new_key)
 
 
+def trim_overshoots(
+    segments: list[Segment],
+    min_angle_deg: float = 60.0,
+    max_overshoot: float = 0.30,
+) -> list[Segment]:
+    """Coupe les extrémités qui dépassent au-delà d'un mur perpendiculaire.
+
+    Pour chaque segment Si et chaque segment perpendiculaire Sj qui le croise :
+    si une extrémité de Si dépasse la droite porteuse de Sj (i.e. elle est
+    de l'autre côté), on la recule jusqu'au point d'intersection.
+
+    Cela corrige les murs qui traversent les murs porteurs au lieu de
+    s'arrêter proprement sur leur face.
+
+    Args:
+        segments: Segments après snap_t_junctions.
+        min_angle_deg: Angle minimal pour considérer deux segments perpendiculaires.
+        max_overshoot: Dépassement maximal à corriger (m). Au-delà, on ne touche pas.
+
+    Returns:
+        Segments avec les dépassements corrigés.
+    """
+    if not segments:
+        return []
+
+    min_angle_rad = float(np.deg2rad(min_angle_deg))
+    pts: list[list[float]] = [[s.x1, s.y1, s.x2, s.y2] for s in segments]
+    n = len(segments)
+    n_trimmed = 0
+
+    for i in range(n):
+        for ei in range(2):
+            ex = pts[i][0] if ei == 0 else pts[i][2]
+            ey = pts[i][1] if ei == 0 else pts[i][3]
+            # Autre extrémité (intérieure)
+            ix = pts[i][2] if ei == 0 else pts[i][0]
+            iy = pts[i][3] if ei == 0 else pts[i][1]
+
+            for j in range(n):
+                if j == i:
+                    continue
+                if _angle_between(pts[i], pts[j]) < min_angle_rad:
+                    continue
+
+                # Vecteur normal de Sj
+                djx = pts[j][2] - pts[j][0]
+                djy = pts[j][3] - pts[j][1]
+                jlen = float(np.hypot(djx, djy))
+                if jlen < 1e-9:
+                    continue
+                jux, juy = djx / jlen, djy / jlen
+                jnx, jny = -juy, jux  # normale de Sj
+
+                # Signe de chaque extrémité de Si par rapport à la droite Sj
+                def side(px: float, py: float) -> float:
+                    return (px - pts[j][0]) * jnx + (py - pts[j][1]) * jny
+
+                side_e = side(ex, ey)   # extrémité libre
+                side_i = side(ix, iy)   # extrémité intérieure
+
+                # Si les deux extrémités sont du même côté → pas de croisement
+                if side_e * side_i >= 0:
+                    continue
+
+                # L'extrémité libre dépasse → calculer le point d'intersection
+                p = _line_intersection(pts[i], pts[j])
+                if p is None:
+                    continue
+
+                # Vérifier que P est bien sur Sj (pas à l'extérieur)
+                t_on_j = (p[0] - pts[j][0]) * jux + (p[1] - pts[j][1]) * juy
+                if not (-0.02 <= t_on_j <= jlen + 0.02):
+                    continue
+
+                # Vérifier que le dépassement est raisonnable
+                overshoot = float(np.hypot(p[0] - ex, p[1] - ey))
+                if overshoot > max_overshoot:
+                    continue
+
+                # Reculer l'extrémité jusqu'à P
+                _apply_endpoint(pts, i, ei, p[0], p[1])
+                n_trimmed += 1
+                break  # une seule correction par extrémité
+
+    result: list[Segment] = []
+    for i, seg in enumerate(segments):
+        x1, y1, x2, y2 = pts[i]
+        length = float(np.hypot(x2 - x1, y2 - y1))
+        if length < _MIN_SEGMENT_LENGTH:
+            continue
+        result.append(DetectedSegment(
+            x1=float(x1), y1=float(y1),
+            x2=float(x2), y2=float(y2),
+            source_slice=seg.source_slice,
+            confidence=seg.confidence,
+        ))
+
+    logger.info("trim_overshoots : %d extrémités recoupées.", n_trimmed)
+    return result
+
+
 def apply_light_topology(
     segments: list[Segment],
     snap_tolerance: float = 0.03,
     corner_max_extension: float = 0.15,
     corner_min_angle_deg: float = 60.0,
 ) -> list[Segment]:
-    """Applique snap, fermeture de coins et raccordement des T-junctions.
+    """Applique snap, fermeture de coins, raccordement T et trim des dépassements.
 
-    Remplace ``_resolve_intersections(distance=0.50)`` qui détruisait des
-    segments en étendant trop agressivement (89 → 37 segments).
-
-    Ordre : snap_endpoints → close_corners (L) → snap_t_junctions (T).
+    Ordre : snap_endpoints → close_corners (L) → snap_t_junctions (T)
+            → trim_overshoots (coupe les dépassements).
 
     Args:
         segments: Segments après snap angulaire + pairing.
@@ -453,11 +552,12 @@ def apply_light_topology(
     snapped = snap_endpoints(segments, snap_tolerance)
     closed = close_corners(snapped, corner_max_extension, corner_min_angle_deg)
     t_joined = snap_t_junctions(closed, corner_max_extension, corner_min_angle_deg)
+    trimmed = trim_overshoots(t_joined, corner_min_angle_deg)
     logger.info(
         "apply_light_topology : %d → %d segments (snap=%.3fm, coin=%.3fm).",
-        len(segments), len(t_joined), snap_tolerance, corner_max_extension,
+        len(segments), len(trimmed), snap_tolerance, corner_max_extension,
     )
-    return t_joined
+    return trimmed
 
 
 # ---------------------------------------------------------------------------
