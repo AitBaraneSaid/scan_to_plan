@@ -18,6 +18,32 @@ morphology:
   kernel_size: 3
   close_iterations: 1
   open_iterations: 0
+wall_detection_method: contour_candidates
+contour_candidates:
+  fallback_to_hough: true
+  min_component_area_px: 18
+  approx_epsilon_px: 2.0
+  candidate_min_length_m: 0.15
+  candidate_max_raster_distance_m: 0.06
+  candidate_min_support_ratio: 0.40
+  candidate_spur_max_length_m: 0.25
+  candidate_attached_noise_max_length_m: 0.35
+  candidate_attached_noise_min_anchor_length_m: 0.50
+  candidate_attached_noise_min_angle_deg: 12.0
+  candidate_orthogonal_protection_tolerance_deg: 10.0
+  candidate_duplicate_max_angle_deg: 4.0
+  candidate_duplicate_max_lateral_dist_m: 0.04
+  candidate_duplicate_max_endpoint_gap_m: 0.08
+  candidate_same_facade_min_overlap_ratio: 0.35
+  candidate_local_merge_max_gap_m: 0.15
+  candidate_local_merge_angle_tol_deg: 4.0
+  same_facade_max_perp_distance_m: 0.04
+  same_facade_max_angle_diff_deg: 4.0
+  same_facade_refit_max_endpoint_gap_m: 0.08
+  same_facade_min_overlap_ratio: 0.35
+  same_facade_min_support_ratio: 0.40
+  same_facade_refit_use_orthogonal_regression: true
+  opening_protection_max_opening_support_ratio: 0.10
 hough:
   rho: 1
   theta_deg: 0.5

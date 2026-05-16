@@ -23,7 +23,11 @@ class UnsupportedFormatError(ValueError):
     """Levée quand l'extension du fichier n'est pas supportée."""
 
 
-def read_e57(path: Path) -> np.ndarray:
+def read_e57(
+    path: Path,
+    max_points: int | None = None,
+    random_seed: int = 0,
+) -> np.ndarray:
     """Lit un fichier E57 et retourne le nuage de points en mètres.
 
     Gère les fichiers multi-scans : les matrices de transformation de chaque
@@ -55,13 +59,20 @@ def read_e57(path: Path) -> np.ndarray:
 
     e57 = pye57.E57(str(path))
     all_points: list[np.ndarray] = []
+    rng = np.random.default_rng(random_seed) if max_points is not None else None
 
     scan_count = e57.scan_count
     logger.debug("Nombre de scans dans le fichier : %d", scan_count)
 
     for scan_index in range(scan_count):
         raw = e57.read_scan_raw(scan_index)
-        xyz = _extract_xyz_from_raw(raw)
+        scan_limit = None
+        if max_points is not None:
+            remaining_scans = max(1, scan_count - scan_index)
+            already_loaded = sum(len(points) for points in all_points)
+            remaining_points = max(0, max_points - already_loaded)
+            scan_limit = max(0, int(np.ceil(remaining_points / remaining_scans)))
+        xyz = _extract_xyz_from_raw(raw, max_points=scan_limit, rng=rng)
         if xyz is None or len(xyz) == 0:
             logger.warning("Scan %d : aucun point valide, ignoré.", scan_index)
             continue
@@ -73,16 +84,25 @@ def read_e57(path: Path) -> np.ndarray:
 
         logger.debug("Scan %d : %d points chargés.", scan_index, len(xyz))
         all_points.append(xyz)
+        if max_points is not None and sum(len(points) for points in all_points) >= max_points:
+            break
 
     if not all_points:
         raise RuntimeError(f"Aucun point valide trouvé dans le fichier E57 : {path}")
 
-    points = np.vstack(all_points).astype(np.float64)
+    points = np.vstack(all_points)
+    if max_points is not None and len(points) > max_points:
+        points = points[:max_points]
     _log_point_cloud_info(points, path, "E57")
     return points
 
 
-def _extract_xyz_from_raw(raw: dict) -> np.ndarray | None:
+def _extract_xyz_from_raw(
+    raw: dict,
+    *,
+    max_points: int | None = None,
+    rng: np.random.Generator | None = None,
+) -> np.ndarray | None:
     """Extrait les coordonnées XYZ depuis le dictionnaire brut d'un scan pye57.
 
     Args:
@@ -92,15 +112,35 @@ def _extract_xyz_from_raw(raw: dict) -> np.ndarray | None:
         Array (N, 3) float64 ou None si les données sont absentes.
     """
     try:
-        x = np.asarray(raw["cartesianX"], dtype=np.float64)
-        y = np.asarray(raw["cartesianY"], dtype=np.float64)
-        z = np.asarray(raw["cartesianZ"], dtype=np.float64)
+        x = np.asarray(raw["cartesianX"])
+        y = np.asarray(raw["cartesianY"])
+        z = np.asarray(raw["cartesianZ"])
     except KeyError:
         logger.warning("Le scan ne contient pas de coordonnées cartésiennes (cartesianX/Y/Z).")
         return None
 
+    if max_points is not None and max_points <= 0:
+        return np.empty((0, 3), dtype=np.float64)
+
+    if max_points is not None and len(x) > max_points:
+        if rng is None:
+            rng = np.random.default_rng(0)
+        selected = rng.integers(0, len(x), size=max_points)
+        valid = np.isfinite(x[selected]) & np.isfinite(y[selected]) & np.isfinite(z[selected])
+        selected = selected[valid]
+        points = np.empty((len(selected), 3), dtype=np.float64)
+        points[:, 0] = x[selected]
+        points[:, 1] = y[selected]
+        points[:, 2] = z[selected]
+        return points
+
     mask = np.isfinite(x) & np.isfinite(y) & np.isfinite(z)
-    return np.column_stack([x[mask], y[mask], z[mask]])
+    count = int(mask.sum())
+    points = np.empty((count, 3), dtype=np.float64)
+    points[:, 0] = x[mask]
+    points[:, 1] = y[mask]
+    points[:, 2] = z[mask]
+    return points
 
 
 def _get_scan_transform(e57: "pye57.E57", scan_index: int) -> np.ndarray | None:
@@ -138,13 +178,12 @@ def _apply_transform(points: np.ndarray, matrix: np.ndarray) -> np.ndarray:
     Returns:
         Array (N, 3) float64 transformé.
     """
-    ones = np.ones((len(points), 1), dtype=np.float64)
-    homogeneous = np.hstack([points, ones])
-    transformed = (matrix @ homogeneous.T).T
-    return np.asarray(transformed[:, :3], dtype=np.float64)
+    rotation = matrix[:3, :3]
+    translation = matrix[:3, 3]
+    return np.asarray(points @ rotation.T + translation, dtype=np.float64)
 
 
-def read_las(path: Path) -> np.ndarray:
+def read_las(path: Path, max_points: int | None = None, random_seed: int = 0) -> np.ndarray:
     """Lit un fichier LAS ou LAZ et retourne le nuage de points en mètres.
 
     Les coordonnées sont automatiquement converties via les facteurs d'échelle
@@ -181,7 +220,13 @@ def read_las(path: Path) -> np.ndarray:
         raise RuntimeError(f"Fichier LAS/LAZ vide : {path}")
 
     mask = np.isfinite(x) & np.isfinite(y) & np.isfinite(z)
-    points = np.column_stack([x[mask], y[mask], z[mask]])
+    if max_points is not None and int(mask.sum()) > max_points:
+        rng = np.random.default_rng(random_seed)
+        selected = rng.integers(0, len(x), size=max_points)
+        selected = selected[mask[selected]]
+        points = np.column_stack([x[selected], y[selected], z[selected]])
+    else:
+        points = np.column_stack([x[mask], y[mask], z[mask]])
 
     if not mask.all():
         logger.warning("%d points avec coordonnées non finies supprimés.", (~mask).sum())
@@ -190,7 +235,11 @@ def read_las(path: Path) -> np.ndarray:
     return points
 
 
-def read_point_cloud(path: Path) -> np.ndarray:
+def read_point_cloud(
+    path: Path,
+    max_points: int | None = None,
+    random_seed: int = 0,
+) -> np.ndarray:
     """Lit un nuage de points en dispatchant selon l'extension du fichier.
 
     Formats supportés : .e57, .las, .laz
@@ -216,9 +265,9 @@ def read_point_cloud(path: Path) -> np.ndarray:
     logger.debug("Format détecté : %s pour le fichier %s", suffix, path.name)
 
     if suffix in _E57_EXTENSIONS:
-        return read_e57(path)
+        return read_e57(path, max_points=max_points, random_seed=random_seed)
     if suffix in _LAS_EXTENSIONS:
-        return read_las(path)
+        return read_las(path, max_points=max_points, random_seed=random_seed)
     if suffix in _NPY_EXTENSIONS:
         return _read_npy(path)
 

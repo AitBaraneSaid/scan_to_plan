@@ -23,7 +23,11 @@ from typing import Any
 import numpy as np
 
 from scan2plan.config import ScanConfig
-from scan2plan.detection.line_detection import DetectedSegment, detect_lines_hough
+from scan2plan.detection.line_detection import (
+    DetectedSegment,
+    detect_lines_hough,
+    detect_walls_from_contour_candidates,
+)
 from scan2plan.detection.morphology import binarize_density_map, morphological_cleanup
 from scan2plan.detection.multi_slice_filter import (
     classify_segments,
@@ -51,7 +55,6 @@ from scan2plan.vectorization.wall_pairing import (
     FacePair,
     PairingConfig,
     Segment,
-    find_wall_pairs,
     pair_wall_faces,
 )
 
@@ -373,9 +376,14 @@ class Scan2PlanPipeline:
         mid_slice = slices_xy.get("mid", slices_xy.get("high", np.empty((0, 2))))
         result.num_points_in_slice = len(mid_slice)
 
-        # 7 — Density map + Hough par slice
+        # 7 — Density map + wall detection par slice
         cfg_h = self.config.hough
         cfg_morph = self.config.morphology
+        detection_method = str(
+            self.config._data.get("wall_detection_method", "contour_candidates")
+        )
+        contour_cfg = self.config._data.get("contour_candidates", {})
+        fallback_to_hough = bool(contour_cfg.get("fallback_to_hough", True))
         segments_by_slice: dict[str, list[DetectedSegment]] = {}
         density_maps: dict[str, DensityMapResult] = {}
         all_detected: list[DetectedSegment] = []
@@ -396,18 +404,46 @@ class Scan2PlanPipeline:
                 cfg_morph.close_iterations,
                 cfg_morph.open_iterations,
             )
-            segs: list[DetectedSegment] = self._step(
-                f"Hough [{label}]",
-                lambda b=binary, d=dmap, lbl=label: detect_lines_hough(
-                    b, d,
-                    rho=cfg_h.rho,
-                    theta_deg=cfg_h.theta_deg,
-                    threshold=cfg_h.threshold,
-                    min_line_length=cfg_h.min_line_length,
-                    max_line_gap=cfg_h.max_line_gap,
-                    source_slice=lbl,
-                ),
-            )
+            if detection_method == "hough":
+                segs: list[DetectedSegment] = self._step(
+                    f"Hough [{label}]",
+                    lambda b=binary, d=dmap, lbl=label: detect_lines_hough(
+                        b, d,
+                        rho=cfg_h.rho,
+                        theta_deg=cfg_h.theta_deg,
+                        threshold=cfg_h.threshold,
+                        min_line_length=cfg_h.min_line_length,
+                        max_line_gap=cfg_h.max_line_gap,
+                        source_slice=lbl,
+                    ),
+                )
+            else:
+                segs = self._step(
+                    f"Contour candidates [{label}]",
+                    lambda b=binary, d=dmap, lbl=label: detect_walls_from_contour_candidates(
+                        b,
+                        d,
+                        config=contour_cfg,
+                        source_slice=lbl,
+                    ),
+                )
+                if not segs and fallback_to_hough:
+                    logger.warning(
+                        "Contour candidates [%s] : aucun segment, fallback Hough.",
+                        label,
+                    )
+                    segs = self._step(
+                        f"Hough fallback [{label}]",
+                        lambda b=binary, d=dmap, lbl=label: detect_lines_hough(
+                            b, d,
+                            rho=cfg_h.rho,
+                            theta_deg=cfg_h.theta_deg,
+                            threshold=cfg_h.threshold,
+                            min_line_length=cfg_h.min_line_length,
+                            max_line_gap=cfg_h.max_line_gap,
+                            source_slice=lbl,
+                        ),
+                    )
             segments_by_slice[label] = segs
             all_detected.extend(segs)
 

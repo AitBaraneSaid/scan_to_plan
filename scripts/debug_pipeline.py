@@ -423,6 +423,7 @@ def step0_preprocessing(
     floor_index: int = 0,
     floor_z_override: float | None = None,
     ceiling_z_override: float | None = None,
+    max_raw_points: int | None = 8_000_000,
 ) -> tuple[np.ndarray, FloorCeiling, BuildingStructure]:
     """Lit, downsample, SOR, detecte la structure du batiment, filtre l'etage.
 
@@ -448,8 +449,10 @@ def step0_preprocessing(
         print(f"  Points NPY (cache)    : {len(points):>12,}  (downsampling/SOR sautés)")
     else:
         # Lecture
-        points_raw = read_point_cloud(input_path)
+        points_raw = read_point_cloud(input_path, max_points=max_raw_points)
         print(f"  Points bruts          : {len(points_raw):>12,}")
+        if max_raw_points is not None:
+            print(f"  Limite debug lecture  : {max_raw_points:>12,} points max")
 
         # Downsampling
         cfg_pre = cfg.preprocessing
@@ -1918,6 +1921,7 @@ def run_debug_pipeline(
     floor_index: int = 0,
     floor_z_override: float | None = None,
     ceiling_z_override: float | None = None,
+    max_raw_points: int | None = 8_000_000,
 ) -> None:
     """Execute le pipeline complet avec visualisation de chaque etape.
 
@@ -1954,6 +1958,7 @@ def run_debug_pipeline(
             floor_index=floor_index,
             floor_z_override=floor_z_override,
             ceiling_z_override=ceiling_z_override,
+            max_raw_points=max_raw_points,
         )
         z_floor = selected_floor.floor_z
         z_ceiling = selected_floor.ceiling_z
@@ -2317,6 +2322,8 @@ if __name__ == "__main__":
                         help="Override Z du sol (metres)")
     parser.add_argument("--ceiling-z", type=float, default=None,
                         help="Override Z du plafond (metres)")
+    parser.add_argument("--max-raw-points", type=int, default=8_000_000,
+                        help="Limite de points lus pour le debug (0 = lire tout). Defaut: 8000000")
     args = parser.parse_args()
 
     input_file = args.input
@@ -2335,4 +2342,5 @@ if __name__ == "__main__":
         floor_index=args.floor,
         floor_z_override=args.floor_z,
         ceiling_z_override=args.ceiling_z,
+        max_raw_points=None if args.max_raw_points == 0 else args.max_raw_points,
     )
